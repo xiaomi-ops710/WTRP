@@ -1,0 +1,26 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-electron/
+release/
+
+# Local verification scripts, logs & temporary captures
+verify_*.cjs
+_mock_*.cjs
+_unit_out*/
+screenshots*/
+*.log
+npm-debug.log*
+
+# Sensitive user data & environment files (never commit!)
+.env
+.env.*
+secrets.json
+config.json
+history.json
+favorites.json
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
