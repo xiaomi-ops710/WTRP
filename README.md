@@ -2,7 +2,7 @@
 
   <!-- ヘッダーバナー -->
   <a href="https://github.com/xiaomi-ops710/WTRP">
-    <img src="./docs/banner.png" alt="WTRP - Windows Terminal Recovery Project" width="100%" />
+    <img src="./docs/screenshots/banner.png" alt="WTRP - Windows Terminal Recovery Project" width="100%" />
   </a>
 
   <br />
