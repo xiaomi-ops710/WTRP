@@ -47,7 +47,7 @@ export function buildFlashPreview(
 ): string {
   const p = partition ?? config.targetPartition;
   const s = slot ?? config.targetSlot;
-  const img = config.imagePath || '<未設定: recovery.img>';
+  const img = (config.imagePath || '<未設定: recovery.img>').replace(/^"(.*)"$/, '$1');
   const sets = buildFlashArgSets({
     partition: p,
     slot: s,

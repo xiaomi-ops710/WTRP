@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getModeCapabilities } from '../shared/deviceFilter';
+import { resolveTargetSerialForTool } from '../shared/serialArgs';
 import {
   AppConfig,
   CommandAction,
@@ -106,7 +107,11 @@ export function FlashScreen({
     return true;
   };
 
-  const targetSerial = deviceStatus.selectedSerial ?? deviceStatus.serial;
+  const targetSerial = resolveTargetSerialForTool(
+    'fastboot',
+    deviceStatus,
+    config.alwaysAttachSerial
+  );
 
   const previewText = buildFlashPreview(config, config.targetPartition, config.targetSlot, {
     flashBothSlots,
@@ -115,41 +120,37 @@ export function FlashScreen({
     serial: targetSerial,
   });
 
-  const handleFlash = () => {
-    if (!checkPrereqs()) return;
-    const slotLabel = flashBothSlots
-      ? 'Slot A → B（連続）'
-      : config.targetSlot === 'none'
-        ? '自動'
-        : `Slot ${config.targetSlot.toUpperCase()}`;
+  const disabledReason = isRunning
+    ? '別のコマンドが実行中です。完了または停止してから実行してください。'
+    : !config.platformToolsDir || !validation.fastbootExists
+      ? 'fastboot.exe が未設定または未検出です（Settings で設定してください）。'
+      : !config.imagePath || !validation.imageExists
+        ? '有効なイメージファイル (.img) を選択してください。'
+        : null;
 
-    onRequestConfirm({
-      title: flashBothSlots
-        ? `${config.targetPartition} を両スロット書込`
-        : `${config.targetPartition} へ書き込み`,
-      description: flashBothSlots
-        ? 'Slot A 書き込み成功後に Slot B を書き込みます（A 失敗時は即中止）。'
-        : '対象パーティションとイメージを確認してください。',
-      details: [
-        { label: 'Partition', value: config.targetPartition },
-        { label: 'Slot', value: slotLabel },
-        { label: 'Image', value: config.imagePath },
-      ],
-      commandPreview: previewText,
-      danger: true,
-      onConfirm: () =>
-        onExecute({
-          type: 'flash-image',
-          partition: config.targetPartition,
-          slot: flashBothSlots ? 'none' : config.targetSlot,
-          flashBothSlots,
-          disableVerity: isVbmeta && disableVerity,
-          disableVerification: isVbmeta && disableVerification,
-        }),
+  // Single authoritative TWRP swipe: directly executes Flash with full pre-check & error visibility
+  const handleFlash = () => {
+    if (isRunning) {
+      showToast({ tone: 'warning', message: '別のコマンドが実行中です。完了までお待ちください。' });
+      return;
+    }
+    if (!checkPrereqs()) return;
+
+    void onExecute({
+      type: 'flash-image',
+      partition: config.targetPartition,
+      slot: flashBothSlots ? 'none' : config.targetSlot,
+      flashBothSlots,
+      disableVerity: isVbmeta && disableVerity,
+      disableVerification: isVbmeta && disableVerification,
     });
   };
 
   const handleBoot = () => {
+    if (isRunning) {
+      showToast({ tone: 'warning', message: '別のコマンドが実行中です。完了までお待ちください。' });
+      return;
+    }
     if (!checkPrereqs()) return;
     onRequestConfirm({
       title: '一時起動 (fastboot boot)',
@@ -341,7 +342,7 @@ export function FlashScreen({
               <HelpPopover
                 title="両スロット連続書込 (A → B)"
                 ariaLabel="両スロット連続書込の説明"
-                text="Slot A (--slot=a) へ書き込んだ後、成功した場合のみ Slot B (--slot=b) へ書き込みます。Slot A が失敗した場合は即停止します。"
+                text="Slot A (<partition>_a) へ書き込んだ後、成功した場合のみ Slot B (<partition>_b) へ書き込みます。Slot A が失敗した場合は即停止します。"
               />
             </div>
           </div>
@@ -376,6 +377,14 @@ export function FlashScreen({
               );
             })}
           </div>
+          {isNonAB && !flashBothSlots && config.targetSlot !== 'none' && (
+            <div className="border border-amber-500/50 bg-amber-950/30 px-2.5 py-1.5 text-[10.5px] text-amber-200 flex items-start gap-1.5">
+              <Icon name="warning" size={14} className="text-amber-300 shrink-0 mt-0.5" />
+              <span>
+                この端末は非 A/B（非スロット）の可能性があります。`{config.targetPartition}_{config.targetSlot}` が存在せずエラーになる場合は Slot を「自動」にしてください。
+              </span>
+            </div>
+          )}
         </fieldset>
 
       </div>
@@ -383,6 +392,13 @@ export function FlashScreen({
       {/* Bottom preview + Swipe to confirm Flash + optional fastboot boot (hidden in fastbootd) + Queue */}
       <div className="flex flex-col gap-2 shrink-0 pt-2 border-t border-[#2E2E2E]">
         <CommandPreviewCard command={previewText} />
+
+        {disabledReason && (
+          <p className="text-[10.5px] text-amber-300 flex items-center gap-1 leading-snug">
+            <Icon name="info" size={13} className="shrink-0" />
+            <span className="truncate">{disabledReason}</span>
+          </p>
+        )}
 
         <div className="flex items-center justify-end gap-2">
           <button

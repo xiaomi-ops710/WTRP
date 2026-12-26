@@ -1,3 +1,5 @@
+import type { DeviceStatus } from './types';
+
 const ADB_EXCLUDED_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'devices',
   'version',
@@ -94,6 +96,23 @@ export function shouldAttachSerial(tool: 'adb' | 'fastboot', args: string[]): bo
     return !ADB_EXCLUDED_SUBCOMMANDS.has(lower);
   }
   return !FASTBOOT_EXCLUDED_SUBCOMMANDS.has(lower);
+}
+
+export function resolveTargetSerialForTool(
+  tool: 'adb' | 'fastboot',
+  deviceStatus: Pick<DeviceStatus, 'devices' | 'selectedSerial' | 'serial'>,
+  alwaysAttachSerial = false
+): string | null {
+  if (alwaysAttachSerial) {
+    const raw = deviceStatus.selectedSerial ?? deviceStatus.serial;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  }
+  const sameTransport = (deviceStatus.devices ?? []).filter((d) => d.transport === tool);
+  if (sameTransport.length < 2) {
+    return null;
+  }
+  const selected = deviceStatus.selectedSerial;
+  return typeof selected === 'string' && selected.trim() ? selected.trim() : null;
 }
 
 export function applySerialToArgs(

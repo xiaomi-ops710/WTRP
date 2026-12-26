@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getModeCapabilities } from '../shared/deviceFilter';
+import { resolveTargetSerialForTool } from '../shared/serialArgs';
 import {
   AppConfig,
   CommandAction,
@@ -53,7 +54,7 @@ export function InstallScreen({
   onNotifyMissing,
 }: InstallScreenProps) {
   const { showToast } = useToast();
-  const { addToQueue, activeRun, progress } = useCommandConsole();
+  const { addToQueue, activeRun, progress, isStopping, cancelActive } = useCommandConsole();
   const caps = getModeCapabilities(deviceStatus.mode);
   const isSideloadRunning =
     isRunning && Boolean(activeRun?.displayCommand.toLowerCase().includes('sideload'));
@@ -113,10 +114,26 @@ export function InstallScreen({
     }
   };
 
-  const targetSerial = deviceStatus.selectedSerial ?? deviceStatus.serial;
+  const targetSerial = resolveTargetSerialForTool(
+    'adb',
+    deviceStatus,
+    config.alwaysAttachSerial
+  );
   const sideloadPreview = buildSideloadPreview(config, targetSerial);
 
+  const sideloadDisabledReason = isRunning
+    ? '別のコマンドが実行中です。'
+    : !config.platformToolsDir || !validation.adbExists
+      ? 'adb.exe が未設定または未検出です（Settings で設定）。'
+      : !config.romZipPath || !validation.romZipExists
+        ? '有効なカスタムROM (.zip) を選択してください。'
+        : null;
+
   const handleSideload = () => {
+    if (isRunning) {
+      showToast({ tone: 'warning', message: '別のコマンドが実行中です。完了までお待ちください。' });
+      return;
+    }
     if (!config.platformToolsDir || !validation.adbExists) {
       onNotifyMissing('adb.exe が見つかりません。Settings から設定してください。');
       return;
@@ -125,19 +142,7 @@ export function InstallScreen({
       onNotifyMissing('有効なカスタムROM (.zip) を選択してください。');
       return;
     }
-    onRequestConfirm({
-      title: 'ADB Sideload',
-      description: '選択中の ROM (.zip) を送信します。',
-      details: [
-        { label: 'ROM', value: config.romZipPath },
-        ...(validation.romZipSizeBytes !== null
-          ? [{ label: 'Size', value: formatBytes(validation.romZipSizeBytes) }]
-          : []),
-      ],
-      commandPreview: sideloadPreview,
-      danger: true,
-      onConfirm: () => onExecute({ type: 'install-sideload' }),
-    });
+    void onExecute({ type: 'install-sideload' });
   };
 
   const handleSideloadDisabledAttempt = () => {
@@ -296,11 +301,21 @@ export function InstallScreen({
       <div className="flex flex-col gap-2.5 shrink-0 pt-1 border-t border-[#2E2E2E]">
         {isSideloadRunning && (
           <div className="bg-[#050505] border border-[#2A2A2A] px-2.5 py-2 flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-[11px] font-mono">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
               <span className="text-neutral-300 truncate">ADB Sideload 転送中...</span>
-              <span className="text-[#40C4FF] font-semibold tabular-nums shrink-0">
-                {progress ? `${progress.percent}%` : '...'}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-[#40C4FF] font-semibold tabular-nums">
+                  {progress ? `${progress.percent}%` : '...'}
+                </span>
+                <button
+                  type="button"
+                  disabled={isStopping}
+                  onClick={() => void cancelActive()}
+                  className="bg-[#C62828] hover:bg-[#D32F2F] disabled:opacity-55 px-2 py-0.5 text-[10px] font-sans font-semibold text-white cursor-pointer"
+                >
+                  {isStopping ? '停止中…' : '停止'}
+                </button>
+              </div>
             </div>
             <TwrpProgressBar
               percent={progress?.percent ?? null}
@@ -337,6 +352,12 @@ export function InstallScreen({
         {caps.canRunAdbSideload ? (
           <div className="flex flex-col gap-1.5">
             <CommandPreviewCard command={sideloadPreview} />
+            {sideloadDisabledReason && (
+              <p className="text-[10.5px] text-amber-300 flex items-center gap-1">
+                <Icon name="info" size={13} className="shrink-0" />
+                <span className="truncate">{sideloadDisabledReason}</span>
+              </p>
+            )}
             <div className="flex justify-end">
               <button
                 type="button"

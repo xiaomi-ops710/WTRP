@@ -13,11 +13,16 @@ interface SwipeSliderProps {
 }
 
 const DEFAULT_THUMB_WIDTH = 86;
+const LEFT_GRAB_SLOP_PX = 28;
 
 /**
  * Authentic TWRP "Swipe to ..." slider control.
- * Ref-backed pointer tracking with window listener fallbacks ensures dragging
- * to the right edge always confirms cleanly and immediately resets to 0.
+ * - All drag state lives in refs so parent re-renders (clock / device polling / logs)
+ *   never break an active drag or capture stale closures.
+ * - Uses ResizeObserver + live getBoundingClientRect() measurement so hidden <dialog>
+ *   mounts or narrow resizes always yield progress = 1.0 at the right edge.
+ * - Handles lostpointercapture (e.g. frameless Windows resize hit-test borders)
+ *   so the thumb never stalls at the right edge and always evaluates + resets cleanly.
  */
 export function SwipeSlider({
   label,
@@ -36,24 +41,44 @@ export function SwipeSlider({
     pointerId: number;
     startX: number;
     maxTravel: number;
+    lastClientX: number;
+    captureEl: HTMLElement | null;
   } | null>(null);
   const progressRef = useRef(0);
   const firedRef = useRef(false);
-  const maxTravelRef = useRef(200);
+  const maxTravelRef = useRef(0);
   const onConfirmRef = useRef(onConfirm);
+  const onDisabledAttemptRef = useRef(onDisabledAttempt);
   const disabledRef = useRef(disabled);
   const cleanupListenersRef = useRef<(() => void) | null>(null);
+  const nudgeTimerRef = useRef<number | null>(null);
 
   onConfirmRef.current = onConfirm;
+  onDisabledAttemptRef.current = onDisabledAttempt;
   disabledRef.current = disabled;
 
   const [progress, setProgress] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const [nudgeHint, setNudgeHint] = useState(false);
 
   const measureMaxTravel = useCallback((): number => {
+    const railRect = railRef.current?.getBoundingClientRect();
+    const trackRect = trackRef.current?.getBoundingClientRect();
+    const thumbRect = thumbRef.current?.getBoundingClientRect();
+
     const railW =
-      railRef.current?.clientWidth ?? Math.max(0, (trackRef.current?.clientWidth ?? 300) - 4);
-    const thumbW = thumbRef.current?.offsetWidth || DEFAULT_THUMB_WIDTH;
+      railRect && railRect.width > 4
+        ? railRect.width
+        : trackRect && trackRect.width > 8
+          ? trackRect.width - 4
+          : 0;
+    const thumbW =
+      thumbRect && thumbRect.width > 10 ? thumbRect.width : DEFAULT_THUMB_WIDTH;
+
+    if (railW <= thumbW) {
+      return maxTravelRef.current > 1 ? maxTravelRef.current : 1;
+    }
+
     const travel = Math.max(1, railW - thumbW);
     maxTravelRef.current = travel;
     return travel;
@@ -73,35 +98,47 @@ export function SwipeSlider({
     setProgress(0);
   }, []);
 
-  const releaseCaptureSafe = useCallback((pointerId: number) => {
+  const releaseCaptureSafe = useCallback((el: HTMLElement | null, pointerId: number) => {
     try {
-      thumbRef.current?.releasePointerCapture?.(pointerId);
+      el?.releasePointerCapture?.(pointerId);
     } catch {
       // Ignore already released or unavailable pointer capture
     }
   }, []);
 
-  // Re-measure on mount and whenever rail size changes
+  // Re-measure on mount, next animation frame (post-dialog showModal), and on resize
   useEffect(() => {
-    measureMaxTravel();
-    const el = railRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
+    const updateSize = () => {
       const next = measureMaxTravel();
-      if (dragRef.current) {
+      if (dragRef.current && next > 1) {
         dragRef.current.maxTravel = next;
       }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
+    };
+
+    updateSize();
+    const rafId = window.requestAnimationFrame(updateSize);
+
+    const targets = [trackRef.current, railRef.current].filter(
+      (el): el is HTMLDivElement => el !== null
+    );
+    let ro: ResizeObserver | null = null;
+    if (targets.length > 0 && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateSize);
+      for (const el of targets) ro.observe(el);
+    }
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
   }, [measureMaxTravel]);
 
-  // Cancel any active drag cleanly if disabled flips true or component unmounts
+  // Cancel any active drag cleanly if disabled flips true
   useEffect(() => {
     if (disabled && dragRef.current) {
-      const pid = dragRef.current.pointerId;
+      const { pointerId, captureEl } = dragRef.current;
       detachWindowListeners();
-      releaseCaptureSafe(pid);
+      releaseCaptureSafe(captureEl, pointerId);
       resetVisual();
     }
   }, [disabled, detachWindowListeners, releaseCaptureSafe, resetVisual]);
@@ -110,6 +147,9 @@ export function SwipeSlider({
     return () => {
       detachWindowListeners();
       dragRef.current = null;
+      if (nudgeTimerRef.current !== null) {
+        window.clearTimeout(nudgeTimerRef.current);
+      }
     };
   }, [detachWindowListeners]);
 
@@ -120,14 +160,15 @@ export function SwipeSlider({
       if (pointerId !== undefined && drag.pointerId !== pointerId) return;
 
       detachWindowListeners();
-      releaseCaptureSafe(drag.pointerId);
+      releaseCaptureSafe(drag.captureEl, drag.pointerId);
 
-      const finalProgress =
+      const computedFromX =
         clientX !== null && Number.isFinite(clientX)
           ? computeSwipeProgress(clientX - drag.startX, drag.maxTravel)
           : progressRef.current;
+      const finalProgress = Math.max(progressRef.current, computedFromX);
 
-      // Always reset back to left edge immediately BEFORE invoking onConfirm
+      // Always reset thumb back to left edge BEFORE invoking onConfirm
       resetVisual();
 
       if (
@@ -137,15 +178,24 @@ export function SwipeSlider({
         !firedRef.current
       ) {
         firedRef.current = true;
-        onConfirmRef.current();
+        try {
+          onConfirmRef.current();
+        } finally {
+          // Allow future swipes after this gesture completes
+          window.requestAnimationFrame(() => {
+            firedRef.current = false;
+          });
+        }
       }
     },
     [detachWindowListeners, releaseCaptureSafe, resetVisual]
   );
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const startDrag = (e: React.PointerEvent<HTMLDivElement>, captureTarget: HTMLElement) => {
     if (disabledRef.current) {
-      onDisabledAttempt?.();
+      e.preventDefault();
+      e.stopPropagation();
+      onDisabledAttemptRef.current?.();
       return;
     }
     if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -155,16 +205,23 @@ export function SwipeSlider({
 
     detachWindowListeners();
     firedRef.current = false;
+    setNudgeHint(false);
 
     const maxTravel = measureMaxTravel();
     const startX = e.clientX - progressRef.current * maxTravel;
-    dragRef.current = { pointerId: e.pointerId, startX, maxTravel };
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX,
+      maxTravel,
+      lastClientX: e.clientX,
+      captureEl: captureTarget,
+    };
     setDragging(true);
 
     try {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      captureTarget.setPointerCapture(e.pointerId);
     } catch {
-      // Window listeners below guarantee completion even without capture
+      // Window listeners below guarantee completion even without pointer capture
     }
 
     const onWindowMove = (ev: PointerEvent) => {
@@ -174,6 +231,7 @@ export function SwipeSlider({
         finishDrag(null, false, ev.pointerId);
         return;
       }
+      active.lastClientX = ev.clientX;
       const next = computeSwipeProgress(ev.clientX - active.startX, active.maxTravel);
       progressRef.current = next;
       setProgress(next);
@@ -188,36 +246,78 @@ export function SwipeSlider({
     const onWindowCancel = (ev: PointerEvent) => {
       const active = dragRef.current;
       if (!active || ev.pointerId !== active.pointerId) return;
-      finishDrag(null, false, ev.pointerId);
+      // If user had already reached threshold before OS gesture cancel, confirm safely; else reset
+      const reached = shouldConfirmSwipe(progressRef.current);
+      finishDrag(reached ? active.lastClientX : null, reached, ev.pointerId);
     };
 
     const onWindowBlur = () => {
-      finishDrag(null, false);
+      const active = dragRef.current;
+      if (!active) return;
+      const reached = shouldConfirmSwipe(progressRef.current);
+      finishDrag(reached ? active.lastClientX : null, reached);
     };
 
-    window.addEventListener('pointermove', onWindowMove, { passive: true });
-    window.addEventListener('pointerup', onWindowUp);
-    window.addEventListener('pointercancel', onWindowCancel);
+    window.addEventListener('pointermove', onWindowMove, { passive: true, capture: true });
+    window.addEventListener('pointerup', onWindowUp, { capture: true });
+    window.addEventListener('pointercancel', onWindowCancel, { capture: true });
     window.addEventListener('blur', onWindowBlur);
 
     cleanupListenersRef.current = () => {
-      window.removeEventListener('pointermove', onWindowMove);
-      window.removeEventListener('pointerup', onWindowUp);
-      window.removeEventListener('pointercancel', onWindowCancel);
+      window.removeEventListener('pointermove', onWindowMove, { capture: true });
+      window.removeEventListener('pointerup', onWindowUp, { capture: true });
+      window.removeEventListener('pointercancel', onWindowCancel, { capture: true });
       window.removeEventListener('blur', onWindowBlur);
     };
   };
 
-  const handleTrackClick = () => {
+  const handleThumbPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    startDrag(e, e.currentTarget);
+  };
+
+  const handleTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabledRef.current) {
-      onDisabledAttempt?.();
+      e.preventDefault();
+      e.stopPropagation();
+      onDisabledAttemptRef.current?.();
+      return;
     }
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+
+    const trackRect = trackRef.current?.getBoundingClientRect();
+    if (!trackRect) return;
+    const localX = e.clientX - trackRect.left;
+
+    // Allow grabbing slightly past the thumb's right edge so quick grabs never miss
+    if (localX <= DEFAULT_THUMB_WIDTH + LEFT_GRAB_SLOP_PX) {
+      startDrag(e, thumbRef.current ?? e.currentTarget);
+      return;
+    }
+
+    // Visual nudge if user clicks far right on the track expecting a button click
+    setNudgeHint(true);
+    if (nudgeTimerRef.current !== null) {
+      window.clearTimeout(nudgeTimerRef.current);
+    }
+    nudgeTimerRef.current = window.setTimeout(() => {
+      setNudgeHint(false);
+      nudgeTimerRef.current = null;
+    }, 650);
+  };
+
+  const handleLostPointerCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    const active = dragRef.current;
+    if (!active || active.pointerId !== e.pointerId) return;
+    // On frameless Windows Electron windows, hitting the window border can revoke capture
+    // without delivering window pointerup. Evaluate current progress immediately so the thumb
+    // never stalls at the right edge!
+    finishDrag(active.lastClientX, true, e.pointerId);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (disabledRef.current) {
       if (e.key === 'Enter' || e.key === ' ') {
-        onDisabledAttempt?.();
+        onDisabledAttemptRef.current?.();
       }
       return;
     }
@@ -246,7 +346,8 @@ export function SwipeSlider({
   };
 
   const thumbColor = tone === 'danger' ? '#C62828' : '#0091EA';
-  const leftCss = `calc(${progress} * (100% - ${DEFAULT_THUMB_WIDTH}px))`;
+  const visualProgress = nudgeHint && !dragging && progress === 0 ? 0.08 : progress;
+  const leftCss = `calc(${visualProgress} * (100% - ${DEFAULT_THUMB_WIDTH}px))`;
 
   return (
     <div
@@ -259,9 +360,11 @@ export function SwipeSlider({
       aria-valuenow={Math.round(progress * 100)}
       aria-disabled={disabled}
       data-swipe-progress={Math.round(progress * 100)}
-      onClick={handleTrackClick}
+      data-swipe-dragging={dragging ? 'true' : 'false'}
+      onPointerDown={handleTrackPointerDown}
       onKeyDown={handleKeyDown}
-      className={`relative h-[50px] w-full select-none overflow-hidden bg-[#141414] border border-[#666666] twrp-chamfer touch-none ${
+      style={{ touchAction: 'none', userSelect: 'none' }}
+      className={`twrp-no-drag relative h-[50px] w-full select-none overflow-hidden bg-[#141414] border border-[#666666] twrp-chamfer touch-none ${
         disabled ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'
       }`}
     >
@@ -270,7 +373,7 @@ export function SwipeSlider({
         className="pointer-events-none absolute inset-0 flex items-center justify-center pl-[74px] pr-4 text-[13px] font-normal tracking-wide text-neutral-100"
         style={{ opacity: Math.max(0, 1 - progress * 1.35) }}
       >
-        <span className="truncate">{label}</span>
+        <span className="truncate">{nudgeHint ? '右へドラッグして実行 →' : label}</span>
       </div>
 
       {/* Inner rail (exact reference for maxTravel measurement) */}
@@ -280,22 +383,18 @@ export function SwipeSlider({
           data-swipe-thumb="true"
           draggable={false}
           onDragStart={(e) => e.preventDefault()}
-          onPointerDown={handlePointerDown}
-          onLostPointerCapture={(e) => {
-            if (dragRef.current && dragRef.current.pointerId === e.pointerId) {
-              // Do not cancel immediately if pointer is simply moving outside thumb;
-              // window listeners handle release reliably.
-              return;
-            }
-          }}
-          className={`absolute top-0 bottom-0 flex items-center justify-center gap-0.5 twrp-chamfer-sm touch-none select-none ${
-            dragging ? '' : 'transition-[left] duration-200 ease-out'
-          }`}
+          onPointerDown={handleThumbPointerDown}
+          onLostPointerCapture={handleLostPointerCapture}
           style={{
             width: `${DEFAULT_THUMB_WIDTH}px`,
             left: leftCss,
             backgroundColor: thumbColor,
+            touchAction: 'none',
+            userSelect: 'none',
           }}
+          className={`twrp-no-drag absolute top-0 bottom-0 flex items-center justify-center gap-0.5 twrp-chamfer-sm touch-none select-none ${
+            dragging ? 'cursor-grabbing' : 'transition-[left] duration-200 ease-out cursor-grab'
+          }`}
         >
           <svg
             width="54"

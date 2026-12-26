@@ -7,6 +7,9 @@ import {
   CommandEvent,
   ElectronAPI,
   ExternalCmdRequest,
+  PlatformToolsInstallOptions,
+  PlatformToolsInstallProgress,
+  UpdateState,
 } from '../src/shared/types';
 
 const electronAPI: ElectronAPI = {
@@ -54,7 +57,28 @@ const electronAPI: ElectronAPI = {
   saveLogcat: () => ipcRenderer.invoke('command:save-logcat'),
   extractAiLog: (kind: AiLogExtractKind) => ipcRenderer.invoke('command:extract-ai-log', kind),
   checkWindowsDrivers: () => ipcRenderer.invoke('system:check-drivers'),
+  checkWindowsUpdateDrivers: () => ipcRenderer.invoke('system:check-wu-drivers'),
+  openWindowsUpdateOptionalUpdates: () => ipcRenderer.invoke('system:open-wu-optional'),
+  installWindowsUpdateDrivers: (updateIds: string[]) =>
+    ipcRenderer.invoke('system:install-wu-drivers', updateIds),
   openDeviceManager: () => ipcRenderer.invoke('system:open-device-manager'),
+  restartAdbServer: () => ipcRenderer.invoke('adb:restart-server'),
+  installPlatformTools: (options?: PlatformToolsInstallOptions) =>
+    ipcRenderer.invoke('tools:install', options),
+  installPlatformToolsFromZip: (zipPath: string, options?: PlatformToolsInstallOptions) =>
+    ipcRenderer.invoke('tools:install-zip', zipPath, options),
+  cancelPlatformToolsInstall: () => ipcRenderer.invoke('tools:cancel-install'),
+  onPlatformToolsInstallProgress: (listener: (progress: PlatformToolsInstallProgress) => void) => {
+    const wrapped = (_ipcEvent: IpcRendererEvent, payload: PlatformToolsInstallProgress) => {
+      listener(payload);
+    };
+    ipcRenderer.on('tools:install-progress', wrapped);
+    return () => {
+      ipcRenderer.removeListener('tools:install-progress', wrapped);
+    };
+  },
+  pickPlatformToolsZip: () => ipcRenderer.invoke('dialog:pick-tools-zip'),
+  openPlatformToolsDocs: () => ipcRenderer.invoke('tools:open-docs'),
   setupInitStorage: () => ipcRenderer.invoke('setup:init-storage'),
   setupPrepareTemp: () => ipcRenderer.invoke('setup:prepare-temp'),
   setupDetectTools: () => ipcRenderer.invoke('setup:detect-tools'),
@@ -66,6 +90,21 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke('ai:test-connection', modelOverride),
   sendAiChat: (request: AiChatRequest) => ipcRenderer.invoke('ai:chat', request),
   getAppVersion: () => ipcRenderer.invoke('app:version'),
+  getUpdateState: () => ipcRenderer.invoke('updater:get-state'),
+  checkForUpdates: (options?: { silent?: boolean }) => ipcRenderer.invoke('updater:check', options),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  installUpdate: (options?: { queueRunning?: boolean }) =>
+    ipcRenderer.invoke('updater:install', options),
+  openReleasePage: () => ipcRenderer.invoke('updater:openReleasePage'),
+  onUpdateState: (listener: (state: UpdateState) => void) => {
+    const wrapped = (_ipcEvent: IpcRendererEvent, payload: UpdateState) => {
+      listener(payload);
+    };
+    ipcRenderer.on('updater:state', wrapped);
+    return () => {
+      ipcRenderer.removeListener('updater:state', wrapped);
+    };
+  },
   minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.invoke('window:toggleMaximize'),
   closeWindow: () => ipcRenderer.invoke('window:close'),

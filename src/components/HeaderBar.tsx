@@ -11,6 +11,9 @@ interface HeaderBarProps {
   settingsTab?: SettingsTabId;
   headerProgress: HeaderProgressState | null;
   liveStatus?: LiveStatusState;
+  isRunning?: boolean;
+  isStopping?: boolean;
+  onStopCommand?: () => void;
   queueCount?: number;
   onOpenQueue: () => void;
   onNavigateHome: () => void;
@@ -51,6 +54,9 @@ export function HeaderBar({
   settingsTab = 'paths',
   headerProgress,
   liveStatus = null,
+  isRunning = false,
+  isStopping = false,
+  onStopCommand,
   queueCount = 0,
   onOpenQueue,
   onNavigateHome,
@@ -109,8 +115,26 @@ export function HeaderBar({
           </div>
         </div>
 
-        {/* Right controls: Queue badge + Live Status Ticker / Home */}
+        {/* Right controls: Stop button (when running) + Queue badge + Live Status Ticker / Home */}
         <div className="flex items-center gap-1.5 shrink-0 min-w-0">
+          {isRunning && onStopCommand && (
+            <button
+              type="button"
+              onClick={onStopCommand}
+              disabled={isStopping}
+              aria-label="実行中コマンドを停止"
+              title="実行中のコマンドを強制停止"
+              className="twrp-chamfer-sm twrp-no-drag inline-flex items-center gap-1 bg-[#C62828] hover:bg-[#D32F2F] disabled:opacity-65 px-2 py-1 text-[11px] font-semibold text-white cursor-pointer shrink-0"
+            >
+              <Icon
+                name={isStopping ? 'progress_activity' : 'stop_circle'}
+                size={14}
+                className={isStopping ? 'animate-spin' : ''}
+              />
+              <span>{isStopping ? '停止中…' : '停止'}</span>
+            </button>
+          )}
+
           {!isQueue && queueCount > 0 && (
             <button
               type="button"

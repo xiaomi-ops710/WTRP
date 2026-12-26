@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { getModeCapabilities } from '../shared/deviceFilter';
 import { hasNonAsciiPath } from '../shared/pathUtils';
+import { resolveTargetSerialForTool } from '../shared/serialArgs';
 import {
   AppConfig,
   CommandAction,
@@ -64,7 +65,11 @@ export function WipeScreen({
 
   const caps = getModeCapabilities(deviceStatus.mode);
   const toolsHasNonAscii = hasNonAsciiPath(config.platformToolsDir);
-  const targetSerial = deviceStatus.selectedSerial ?? deviceStatus.serial;
+  const targetSerial = resolveTargetSerialForTool(
+    'fastboot',
+    deviceStatus,
+    config.alwaysAttachSerial
+  );
   const factoryResetPreview = buildWipeFactoryResetPreview(targetSerial);
   const advancedPreview = buildWipeAdvancedPreview(selectedPartitions, targetSerial);
 
@@ -104,32 +109,35 @@ export function WipeScreen({
   };
 
   const handleFactoryReset = () => {
+    if (isRunning) {
+      showToast({ tone: 'warning', message: '別のコマンドが実行中です。完了までお待ちください。' });
+      return;
+    }
     if (!ensureFastboot()) return;
-    onRequestConfirm({
-      title: 'Factory Reset',
-      description: 'ユーザーデータとキャッシュを消去します。',
-      commandPreview: factoryResetPreview,
-      danger: true,
-      onConfirm: () => onExecute({ type: 'wipe-factory-reset' }),
-    });
+    void onExecute({ type: 'wipe-factory-reset' });
   };
 
   const handleFormatDataConfirmed = () => {
+    if (isRunning) {
+      showToast({ tone: 'warning', message: '別のコマンドが実行中です。完了までお待ちください。' });
+      return;
+    }
     if (!ensureFastboot()) return;
     void onExecute({ type: 'wipe-factory-reset' });
     onChangeSubView('main');
   };
 
   const handleAdvancedWipe = () => {
+    if (isRunning) {
+      showToast({ tone: 'warning', message: '別のコマンドが実行中です。完了までお待ちください。' });
+      return;
+    }
     if (!ensureFastboot()) return;
-    if (selectedPartitions.length === 0) return;
-    onRequestConfirm({
-      title: 'パーティション消去',
-      description: '選択したパーティションを消去します。',
-      commandPreview: advancedPreview,
-      danger: true,
-      onConfirm: () => onExecute({ type: 'wipe-advanced', partitions: selectedPartitions }),
-    });
+    if (selectedPartitions.length === 0) {
+      showToast({ tone: 'warning', message: '消去するパーティションを1つ以上選択してください。' });
+      return;
+    }
+    void onExecute({ type: 'wipe-advanced', partitions: selectedPartitions });
   };
 
   const togglePartition = (id: 'userdata' | 'cache' | 'metadata') => {

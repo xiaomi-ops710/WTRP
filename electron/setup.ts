@@ -1,7 +1,6 @@
 import { app } from 'electron';
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { promisify } from 'node:util';
 import { hasNonAsciiPath } from '../src/shared/pathUtils';
 import {
   SetupInitStorageResult,
@@ -18,36 +17,70 @@ import {
 } from './config';
 import { loadFavorites } from './favorites';
 import { loadHistory } from './history';
-import { resolveSafeChildTempDir } from './runner';
-
-const execFileAsync = promisify(execFile);
+import { decodeLineBuffer, killProcessTreeSafe, resolveSafeChildTempDir } from './runner';
 
 async function probeToolVersion(exePath: string, args: string[]): Promise<string | null> {
   if (!exePath || !fs.existsSync(exePath)) return null;
-  try {
-    const res = await execFileAsync(exePath, args, {
-      timeout: 4000,
-      windowsHide: true,
-      encoding: 'utf8',
-      maxBuffer: 256 * 1024,
-    });
-    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
-    const firstLine = combined
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean);
-    return firstLine ?? null;
-  } catch (err: unknown) {
-    if (err && typeof err === 'object' && ('stdout' in err || 'stderr' in err)) {
-      const e = err as { stdout?: string; stderr?: string };
-      const firstLine = `${e.stdout ?? ''}\n${e.stderr ?? ''}`
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find(Boolean);
-      return firstLine ?? null;
+  return new Promise((resolve) => {
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let settled = false;
+    let exitTimer: NodeJS.Timeout | null = null;
+    let child: ReturnType<typeof spawn> | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (exitTimer) clearTimeout(exitTimer);
+      const combined = `${decodeLineBuffer(Buffer.concat(out))}\n${decodeLineBuffer(Buffer.concat(err))}`;
+      const firstLine =
+        combined
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) ?? null;
+      resolve(firstLine);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+        // Ignore
+      }
+      killProcessTreeSafe(child);
+      finish();
+    }, 4500);
+
+    try {
+      child = spawn(exePath, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      finish();
+      return;
     }
-    return null;
-  }
+
+    child.stdout?.on('data', (c: Buffer) => out.push(Buffer.from(c)));
+    child.stderr?.on('data', (c: Buffer) => err.push(Buffer.from(c)));
+    child.once('error', () => finish());
+    child.once('exit', () => {
+      if (settled) return;
+      exitTimer = setTimeout(() => {
+        try {
+          child?.stdout?.destroy();
+          child?.stderr?.destroy();
+        } catch {
+          // Ignore
+        }
+        finish();
+      }, 200);
+    });
+    child.once('close', () => finish());
+  });
 }
 
 /**

@@ -111,13 +111,16 @@ function ToastRow({
           {item.action && (
             <button
               type="button"
+              onPointerDown={() => setPaused(true)}
               onClick={() => {
-                item.action?.onClick();
+                setPaused(true);
+                const handler = item.action?.onClick;
                 onDismiss(item.id);
+                handler?.();
               }}
               className="mt-1.5 inline-flex items-center gap-1 bg-[#0091EA]/25 border border-[#0091EA]/60 px-2 py-0.5 text-[11px] font-medium text-[#80D8FF] hover:bg-[#0091EA]/40 cursor-pointer"
             >
-              <Icon name="settings" size={13} />
+              <Icon name="auto_awesome" size={13} />
               {item.action.label}
             </button>
           )}

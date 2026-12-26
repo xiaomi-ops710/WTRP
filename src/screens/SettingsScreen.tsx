@@ -1,22 +1,28 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import { FALLBACK_GEMINI_MODELS } from '../shared/aiModels';
 import { getModeDisplayLabel } from '../shared/deviceFilter';
 import { hasNonAsciiPath } from '../shared/pathUtils';
 import {
   AppConfig,
+  ConfigPayload,
   DeviceStatus,
   DriverCheckResult,
   GeminiKeyStatus,
   GeminiModelInfo,
   PARTITION_OPTIONS,
   PathValidationStatus,
+  PlatformToolsInstallProgress,
   SLOT_OPTIONS,
   SettingsTabId,
   TargetPartition,
   TargetSlot,
+  UpdateState,
 } from '../shared/types';
 import { ConfirmDialogRequest } from '../components/ConfirmDialog';
+import { DriverUpdateGuideCard } from '../components/DriverUpdateGuideCard';
 import { HelpPopover } from '../components/HelpPopover';
 import { Icon } from '../components/Icon';
+import { TwrpProgressBar } from '../components/TwrpProgressBar';
 import { WtrpLogo } from '../components/WtrpLogo';
 import { useCommandConsole } from '../hooks/useCommandConsole';
 import { useToast } from '../hooks/useToast';
@@ -29,9 +35,12 @@ interface SettingsScreenProps {
   configFilePath: string;
   validation: PathValidationStatus;
   deviceStatus: DeviceStatus;
+  updateState: UpdateState;
   appVersion: string;
   saving: boolean;
   onUpdateConfig: (partial: Partial<AppConfig>) => Promise<void>;
+  onApplyConfigPayload: (payload: ConfigPayload) => void;
+  onRefreshDevice: () => void;
   onSelectImageFile: (filePath: string) => Promise<void>;
   onPickPlatformTools: () => Promise<void>;
   onPickImage: () => Promise<void>;
@@ -58,9 +67,12 @@ export function SettingsScreen({
   configFilePath,
   validation,
   deviceStatus,
+  updateState,
   appVersion,
   saving,
   onUpdateConfig,
+  onApplyConfigPayload,
+  onRefreshDevice,
   onSelectImageFile,
   onPickPlatformTools,
   onPickImage,
@@ -72,7 +84,7 @@ export function SettingsScreen({
   onRequestConfirm,
 }: SettingsScreenProps) {
   const { showToast } = useToast();
-  const { setTransientLiveStatus } = useCommandConsole();
+  const { setTransientLiveStatus, isRunning, queueRunning } = useCommandConsole();
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -86,6 +98,10 @@ export function SettingsScreen({
   const [romDraft, setRomDraft] = useState(config.romZipPath);
   const [detecting, setDetecting] = useState(false);
   const [detectedCandidates, setDetectedCandidates] = useState<string[]>([]);
+  const [addToUserPath, setAddToUserPath] = useState(true);
+  const [installingTools, setInstallingTools] = useState(false);
+  const [installProgress, setInstallProgress] = useState<PlatformToolsInstallProgress | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
 
   // Gemini API state
   const [keyStatus, setKeyStatus] = useState<GeminiKeyStatus>({
@@ -97,15 +113,19 @@ export function SettingsScreen({
   const [showApiKey, setShowApiKey] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
   const [modelDraft, setModelDraft] = useState(config.geminiModel);
-  const [models, setModels] = useState<GeminiModelInfo[]>([]);
+  const [models, setModels] = useState<GeminiModelInfo[]>(FALLBACK_GEMINI_MODELS);
+  const [modelsFetchedLive, setModelsFetchedLive] = useState(false);
+  const [migratedNotice, setMigratedNotice] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [testFeedback, setTestFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
-  // Windows driver check state
+  // Windows driver check & ADB server restart state
   const [checkingDrivers, setCheckingDrivers] = useState(false);
   const [driverResult, setDriverResult] = useState<DriverCheckResult | null>(null);
   const [showIgnoredDrivers, setShowIgnoredDrivers] = useState(false);
+  const [restartingAdb, setRestartingAdb] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const toolsId = useId();
@@ -189,6 +209,170 @@ export function SettingsScreen({
     }
   };
 
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api?.onPlatformToolsInstallProgress) return;
+    return api.onPlatformToolsInstallProgress((prog) => {
+      if (!mountedRef.current) return;
+      setInstallProgress(prog);
+      if (prog.phase === 'downloading') {
+        setTransientLiveStatus({ text: 'platform-tools をダウンロード中', tone: 'running' });
+      } else if (prog.phase === 'extracting' || prog.phase === 'verifying') {
+        setTransientLiveStatus({ text: 'platform-tools を展開中', tone: 'running' });
+      } else if (prog.phase === 'done') {
+        setTransientLiveStatus({ text: '完了', tone: 'success' }, 2600);
+      } else if (prog.phase === 'cancelled') {
+        setTransientLiveStatus({ text: '中断', tone: 'aborted' }, 2400);
+      } else if (prog.phase === 'error') {
+        setTransientLiveStatus({ text: 'エラー', tone: 'error' }, 3000);
+      }
+    });
+  }, [setTransientLiveStatus]);
+
+  const handleInstallPlatformTools = async () => {
+    const api = window.electronAPI;
+    if (!api?.installPlatformTools || installingTools) return;
+    setInstallingTools(true);
+    setInstallError(null);
+    setInstallProgress({
+      phase: 'downloading',
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+      message: 'platform-tools をダウンロード中...',
+    });
+    try {
+      const res = await api.installPlatformTools({ addToUserPath });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        if (res.configPayload) onApplyConfigPayload(res.configPayload);
+        onRefreshDevice();
+        showToast({
+          tone: 'success',
+          title: 'platform-tools 導入完了',
+          message: res.pathMessage ? `${res.message}\n${res.pathMessage}` : res.message,
+        });
+      } else if (res.cancelled) {
+        showToast({ tone: 'info', message: res.message });
+      } else {
+        setInstallError(res.message);
+        showToast({ tone: 'error', title: '自動導入に失敗', message: res.message });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setInstallingTools(false);
+      }
+    }
+  };
+
+  const handleInstallFromLocalZip = async () => {
+    const api = window.electronAPI;
+    if (!api?.pickPlatformToolsZip || !api?.installPlatformToolsFromZip || installingTools) return;
+    const picked = await api.pickPlatformToolsZip();
+    if (!picked) return;
+    setInstallingTools(true);
+    setInstallError(null);
+    try {
+      const res = await api.installPlatformToolsFromZip(picked, { addToUserPath });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        if (res.configPayload) onApplyConfigPayload(res.configPayload);
+        onRefreshDevice();
+        showToast({ tone: 'success', title: 'ZIP から導入完了', message: res.message });
+      } else {
+        setInstallError(res.message);
+        showToast({ tone: 'error', title: 'ZIP 展開エラー', message: res.message });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setInstallingTools(false);
+      }
+    }
+  };
+
+  const handleCancelInstallTools = async () => {
+    await window.electronAPI?.cancelPlatformToolsInstall?.();
+  };
+
+  const handleOpenToolsDocs = async () => {
+    const res = await window.electronAPI?.openPlatformToolsDocs?.();
+    if (res && !res.ok) {
+      showToast({ tone: 'error', message: res.message ?? '公式ページを開けませんでした。' });
+    }
+  };
+
+  const handleRestartAdbServer = async () => {
+    const api = window.electronAPI;
+    if (!api?.restartAdbServer || restartingAdb) return;
+    setRestartingAdb(true);
+    try {
+      const res = await api.restartAdbServer();
+      if (!mountedRef.current) return;
+      showToast({
+        tone: res.ok ? 'success' : 'warning',
+        title: 'ADB サーバー再起動',
+        message: res.message,
+      });
+      if (res.ok) onRefreshDevice();
+    } finally {
+      if (mountedRef.current) setRestartingAdb(false);
+    }
+  };
+
+  const handleCheckForUpdates = async () => {
+    const api = window.electronAPI;
+    if (!api?.checkForUpdates || updateBusy) return;
+    setUpdateBusy(true);
+    try {
+      const res = await api.checkForUpdates({ silent: false });
+      if (!mountedRef.current) return;
+      showToast({
+        tone: res.ok ? (res.state.status === 'available' ? 'success' : 'info') : 'warning',
+        title: 'アップデート確認',
+        message: res.message,
+      });
+    } finally {
+      if (mountedRef.current) setUpdateBusy(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    const api = window.electronAPI;
+    if (!api?.downloadUpdate || updateBusy) return;
+    setUpdateBusy(true);
+    try {
+      const res = await api.downloadUpdate();
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        showToast({ tone: 'error', title: '更新ダウンロード失敗', message: res.message });
+      }
+    } finally {
+      if (mountedRef.current) setUpdateBusy(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    const api = window.electronAPI;
+    if (!api?.installUpdate || isRunning || queueRunning) {
+      showToast({
+        tone: 'warning',
+        message: 'コマンドまたはキュー実行中は更新できません。',
+      });
+      return;
+    }
+    const res = await api.installUpdate({ queueRunning });
+    if (!res.ok) {
+      showToast({ tone: 'warning', title: '更新適用エラー', message: res.message });
+    }
+  };
+
+  const handleOpenReleasePage = async () => {
+    const res = await window.electronAPI?.openReleasePage?.();
+    if (res && !res.ok) {
+      showToast({ tone: 'error', message: res.message ?? 'リリースページを開けませんでした。' });
+    }
+  };
+
   const handleCopyToolsConfirm = () => {
     onRequestConfirm({
       title: 'C:\\platform-tools へコピー',
@@ -257,13 +441,21 @@ export function SettingsScreen({
         });
         return;
       }
-      setModels(res.models);
-      if (!config.geminiModel && res.models.length > 0) {
+      setModels(res.models.length > 0 ? res.models : FALLBACK_GEMINI_MODELS);
+      setModelsFetchedLive(true);
+      if (res.effectiveModel && res.migratedFrom) {
+        await onUpdateConfig({ geminiModel: res.effectiveModel });
+        setModelDraft(res.effectiveModel);
+        setMigratedNotice(
+          `旧モデル (${res.migratedFrom}) は対象外のため、推奨モデル ${res.effectiveModel} へ自動移行しました。`
+        );
+      } else if (!config.geminiModel && res.models.length > 0) {
         await onUpdateConfig({ geminiModel: res.models[0].id });
+        setModelDraft(res.models[0].id);
       }
       showToast({
         tone: 'success',
-        message: res.message ?? `${res.models.length} 件のモデルを取得しました。`,
+        message: res.message ?? `${res.models.length} 件の現行テキストモデルを取得しました。`,
       });
     } finally {
       setLoadingModels(false);
@@ -488,6 +680,119 @@ export function SettingsScreen({
                 <span className={validation.fastbootExists ? 'text-emerald-400' : 'text-red-400'}>
                   fastboot.exe: {validation.fastbootExists ? '検出済み' : '未検出'}
                 </span>
+              </div>
+
+              {/* Platform-Tools Auto-Download & User Path Setup */}
+              <div className="mt-1 border border-[#353535] bg-[#161616] p-2.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-neutral-100">
+                    公式 Platform-Tools 自動導入
+                  </span>
+                  <HelpPopover
+                    title="Platform-Tools 自動ダウンロード"
+                    ariaLabel="Platform-Tools 自動導入の説明"
+                    text="Google 公式の最新 platform-tools-latest-windows.zip をダウンロード・検証し、C:\platform-tools 等の英数字フォルダへ展開して自動で設定します。"
+                  />
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-[11px] text-neutral-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={addToUserPath}
+                    disabled={installingTools}
+                    onChange={(e) => setAddToUserPath(e.target.checked)}
+                    className="twrp-checkbox !w-4 !h-4"
+                  />
+                  <span>ユーザー環境変数 Path に自動追加（setx 不使用・安全追記）</span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={installingTools}
+                    onClick={() => void handleInstallPlatformTools()}
+                    className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#0091EA] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#039BE5] disabled:opacity-50 cursor-pointer"
+                  >
+                    <Icon
+                      name={installingTools ? 'progress_activity' : 'download'}
+                      size={14}
+                      className={installingTools ? 'animate-spin' : ''}
+                    />
+                    {installingTools ? '導入中...' : '自動ダウンロード導入'}
+                  </button>
+
+                  {installingTools && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelInstallTools()}
+                      className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#C62828] px-2.5 py-1.5 text-[11px] text-white hover:bg-[#D32F2F] cursor-pointer"
+                    >
+                      <Icon name="close" size={14} />
+                      キャンセル
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={installingTools}
+                    onClick={() => void handleInstallFromLocalZip()}
+                    className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#4F4F4F] px-2.5 py-1.5 text-[11px] text-white hover:bg-[#616161] disabled:opacity-50 cursor-pointer"
+                  >
+                    <Icon name="folder_zip" size={14} />
+                    ローカル ZIP
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenToolsDocs()}
+                    className="inline-flex items-center gap-1 border border-[#444444] bg-[#1D1D1D] px-2 py-1 text-[10.5px] text-neutral-300 hover:text-white cursor-pointer"
+                  >
+                    <Icon name="open_in_new" size={13} />
+                    公式ページ
+                  </button>
+                </div>
+
+                {installingTools && installProgress && (
+                  <div className="flex flex-col gap-1 pt-1">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                      <span className="text-neutral-200 truncate">{installProgress.message}</span>
+                      {installProgress.percent !== null && (
+                        <span className="font-mono text-[#40C4FF] tabular-nums shrink-0">
+                          {installProgress.percent}%
+                        </span>
+                      )}
+                    </div>
+                    <TwrpProgressBar
+                      percent={installProgress.percent}
+                      showTopDivider={false}
+                      height={16}
+                      label="platform-tools 導入進捗"
+                    />
+                  </div>
+                )}
+
+                {installError && !installingTools && (
+                  <p className="text-[10.5px] text-red-300 break-words">
+                    {installError}（再試行・ローカル ZIP・公式ページから導入できます）
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <label className="inline-flex items-center gap-2 text-[11.5px] text-neutral-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.alwaysAttachSerial}
+                    onChange={(e) => void onUpdateConfig({ alwaysAttachSerial: e.target.checked })}
+                    className="twrp-checkbox !w-4 !h-4"
+                  />
+                  <span>1台接続時も常に -s &lt;serial&gt; を付与する</span>
+                </label>
+                <HelpPopover
+                  title="シリアル番号 (-s) の付与ルール"
+                  ariaLabel="-s 付与設定の説明"
+                  text="既定 OFF: 1台のみ接続時は余計な -s を付けずクリーンなコマンドを実行します。同一モードに2台以上接続されたときだけ自動で -s <serial> を付与します。"
+                />
               </div>
             </div>
 
@@ -761,10 +1066,23 @@ export function SettingsScreen({
                 モデル ID
               </label>
 
+              {migratedNotice && (
+                <div className="border border-sky-500/45 bg-sky-950/30 px-2.5 py-1.5 text-[10.5px] text-sky-200 flex items-center justify-between gap-2">
+                  <span>{migratedNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setMigratedNotice(null)}
+                    className="text-sky-300 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <Icon name="close" size={14} />
+                  </button>
+                </div>
+              )}
+
               {models.length > 0 && (
                 <>
                   <label htmlFor={modelSelectId} className="visually-hidden">
-                    取得済みモデルから選択
+                    現行テキストモデルから選択
                   </label>
                   <select
                     id={modelSelectId}
@@ -776,12 +1094,14 @@ export function SettingsScreen({
                         commitModelId(val);
                       }
                     }}
-                    className="w-full min-w-0 max-w-full border border-[#4A4A4A] bg-[#121212] px-2.5 py-2 text-xs font-mono text-neutral-100"
+                    className="w-full min-w-0 max-w-full border border-[#4A4A4A] bg-[#121212] px-2.5 py-2 text-xs text-neutral-100"
                   >
-                    <option value="">-- 取得済みモデル ({models.length}件) --</option>
+                    <option value="">
+                      -- {modelsFetchedLive ? '取得済み' : '推奨'}テキストモデル ({models.length}件) --
+                    </option>
                     {models.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.id}
+                        {m.displayName || m.id}
                       </option>
                     ))}
                   </select>
@@ -799,7 +1119,7 @@ export function SettingsScreen({
                     commitModelId(modelDraft);
                   }
                 }}
-                placeholder="例: gemini-2.5-flash"
+                placeholder="例: gemini-helium"
                 spellCheck={false}
                 className="w-full min-w-0 border border-[#4A4A4A] bg-[#121212] px-2.5 py-2 text-xs font-mono text-neutral-100 placeholder:text-neutral-500"
               />
@@ -1002,6 +1322,20 @@ export function SettingsScreen({
                   <Icon name="open_in_new" size={14} />
                   デバイスマネージャー
                 </button>
+
+                <button
+                  type="button"
+                  disabled={restartingAdb || !validation.adbExists}
+                  onClick={() => void handleRestartAdbServer()}
+                  className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#444444] px-3 py-1.5 text-xs text-white hover:bg-[#585858] disabled:opacity-45 cursor-pointer"
+                >
+                  <Icon
+                    name={restartingAdb ? 'progress_activity' : 'restart_alt'}
+                    size={14}
+                    className={restartingAdb ? 'animate-spin' : ''}
+                  />
+                  {restartingAdb ? '再起動中...' : 'ADB サーバー再起動'}
+                </button>
               </div>
 
               {driverResult && (
@@ -1082,6 +1416,152 @@ export function SettingsScreen({
                   )}
                 </div>
               )}
+            </div>
+
+            {/* Windows Update Optional Driver (Google, Inc.) Check & 5-step Guide */}
+            <DriverUpdateGuideCard onRefreshDevice={onRefreshDevice} />
+
+            {/* App Auto-Update section (electron-updater / GitHub Releases) */}
+            <div className="border border-[#383838] bg-[#181818] p-2.5 flex flex-col gap-2 min-w-0">
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#40C4FF]">
+                  <Icon name="system_update" size={15} />
+                  アプリ更新
+                </span>
+                <span className="font-mono text-[10.5px] text-neutral-300 shrink-0">
+                  現在 v{appVersion}
+                </span>
+              </div>
+
+              <div className="text-[11px] text-neutral-200 break-words">
+                <span className="text-neutral-400">状態: </span>
+                <span
+                  className={
+                    updateState.status === 'error'
+                      ? 'text-red-300'
+                      : updateState.status === 'available' || updateState.status === 'downloaded'
+                        ? 'text-emerald-300 font-medium'
+                        : 'text-neutral-200'
+                  }
+                >
+                  {updateState.message || (updateState.packaged ? '未確認' : 'パッケージ版でのみ利用可能')}
+                </span>
+                {updateState.checkedAt && (
+                  <span className="ml-1.5 text-[10px] font-mono text-neutral-500">
+                    ({new Date(updateState.checkedAt).toLocaleTimeString('ja-JP', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })})
+                  </span>
+                )}
+              </div>
+
+              {updateState.releaseNotes &&
+                (updateState.status === 'available' || updateState.status === 'downloaded') && (
+                  <div className="bg-[#111111] border border-[#2C2C2C] px-2 py-1.5 text-[10.5px] text-neutral-300 whitespace-pre-wrap break-words max-h-24 overflow-y-auto twrp-scroll">
+                    {updateState.releaseNotes}
+                  </div>
+                )}
+
+              {updateState.status === 'downloading' && updateState.progress && (
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono">
+                    <span className="text-neutral-300 truncate">
+                      {updateState.progress.total > 0
+                        ? `${(updateState.progress.transferred / (1024 * 1024)).toFixed(1)} / ${(
+                            updateState.progress.total /
+                            (1024 * 1024)
+                          ).toFixed(1)} MB`
+                        : 'ダウンロード中...'}
+                    </span>
+                    <span className="text-[#40C4FF] font-semibold tabular-nums shrink-0">
+                      {Math.round(updateState.progress.percent)}%
+                    </span>
+                  </div>
+                  <TwrpProgressBar
+                    percent={Math.round(updateState.progress.percent)}
+                    showTopDivider={false}
+                    height={16}
+                    label="アプリ更新ダウンロード進捗"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={
+                    updateBusy ||
+                    updateState.status === 'checking' ||
+                    updateState.status === 'downloading'
+                  }
+                  onClick={() => void handleCheckForUpdates()}
+                  className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#4F4F4F] px-2.5 py-1.5 text-[11px] text-white hover:bg-[#616161] disabled:opacity-45 cursor-pointer"
+                >
+                  <Icon
+                    name={
+                      updateBusy || updateState.status === 'checking'
+                        ? 'progress_activity'
+                        : 'refresh'
+                    }
+                    size={14}
+                    className={
+                      updateBusy || updateState.status === 'checking' ? 'animate-spin' : ''
+                    }
+                  />
+                  {updateState.status === 'checking' ? '確認中...' : '更新を確認'}
+                </button>
+
+                {updateState.status === 'available' && (
+                  <button
+                    type="button"
+                    disabled={updateBusy}
+                    onClick={() => void handleDownloadUpdate()}
+                    className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#0091EA] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#039BE5] disabled:opacity-45 cursor-pointer"
+                  >
+                    <Icon name="download" size={14} />
+                    ダウンロード
+                  </button>
+                )}
+
+                {updateState.status === 'downloaded' && (
+                  <button
+                    type="button"
+                    disabled={isRunning || queueRunning}
+                    onClick={() => void handleInstallUpdate()}
+                    className="twrp-chamfer-sm inline-flex items-center gap-1 bg-emerald-700 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-600 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Icon name="restart_alt" size={14} />
+                    今すぐ再起動して更新
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleOpenReleasePage()}
+                  className="inline-flex items-center gap-1 border border-[#444444] bg-[#1E1E1E] px-2 py-1 text-[10.5px] text-[#80D8FF] hover:text-white cursor-pointer"
+                >
+                  <Icon name="open_in_new" size={13} />
+                  GitHub Releases を開く
+                </button>
+              </div>
+
+              {updateState.status === 'downloaded' && (isRunning || queueRunning) && (
+                <p className="text-[10.5px] text-amber-300 flex items-center gap-1">
+                  <Icon name="warning" size={13} className="shrink-0" />
+                  <span>コマンド実行中は更新できません</span>
+                </p>
+              )}
+
+              <label className="inline-flex items-center gap-2 text-[11px] text-neutral-200 cursor-pointer pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={config.autoCheckUpdates}
+                  onChange={(e) => void onUpdateConfig({ autoCheckUpdates: e.target.checked })}
+                  className="twrp-checkbox !w-4 !h-4"
+                />
+                <span>起動時に自動確認</span>
+              </label>
             </div>
 
             <dl className="flex flex-col gap-2 min-w-0">

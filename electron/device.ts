@@ -1,5 +1,4 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import { classifyAdbDeviceState, classifyFastbootUserspace } from '../src/shared/deviceFilter';
 import {
   parseDfData,
@@ -17,8 +16,7 @@ import {
   DeviceStatus,
 } from '../src/shared/types';
 import { getToolPaths, validateConfigPaths } from './config';
-
-const execFileAsync = promisify(execFile);
+import { decodeLineBuffer, killProcessTreeSafe } from './runner';
 
 async function runSilentTool(
   executablePath: string,
@@ -26,30 +24,82 @@ async function runSilentTool(
   timeoutMs = 2500,
   maxBuffer = 512 * 1024
 ): Promise<{ stdout: string; stderr: string } | null> {
-  try {
-    const result = await execFileAsync(executablePath, args, {
-      timeout: timeoutMs,
-      windowsHide: true,
-      encoding: 'utf8',
-      maxBuffer,
-    });
-    return {
-      stdout: result.stdout ?? '',
-      stderr: result.stderr ?? '',
+  return new Promise((resolve) => {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let outLen = 0;
+    let errLen = 0;
+    let settled = false;
+    let exitDrainTimer: NodeJS.Timeout | null = null;
+    let child: ReturnType<typeof spawn> | null = null;
+
+    const finish = (result: { stdout: string; stderr: string } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (exitDrainTimer) clearTimeout(exitDrainTimer);
+      resolve(result);
     };
-  } catch (err: unknown) {
-    // fastboot getvar writes to stderr and may still output valid lines
-    if (err && typeof err === 'object' && ('stdout' in err || 'stderr' in err)) {
-      const e = err as { stdout?: string; stderr?: string };
-      if (e.stdout || e.stderr) {
-        return {
-          stdout: e.stdout ?? '',
-          stderr: e.stderr ?? '',
-        };
+
+    const timer = setTimeout(() => {
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+        // Ignore
       }
+      killProcessTreeSafe(child);
+      const out = decodeLineBuffer(Buffer.concat(stdoutChunks));
+      const err = decodeLineBuffer(Buffer.concat(stderrChunks));
+      finish(out || err ? { stdout: out, stderr: err } : null);
+    }, timeoutMs);
+
+    try {
+      child = spawn(executablePath, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      finish(null);
+      return;
     }
-    return null;
-  }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (outLen < maxBuffer) {
+        const take = chunk.subarray(0, Math.max(0, maxBuffer - outLen));
+        stdoutChunks.push(Buffer.from(take));
+        outLen += take.length;
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (errLen < maxBuffer) {
+        const take = chunk.subarray(0, Math.max(0, maxBuffer - errLen));
+        stderrChunks.push(Buffer.from(take));
+        errLen += take.length;
+      }
+    });
+    child.once('error', () => finish(null));
+    child.once('exit', () => {
+      if (settled) return;
+      exitDrainTimer = setTimeout(() => {
+        try {
+          child?.stdout?.destroy();
+          child?.stderr?.destroy();
+        } catch {
+          // Ignore
+        }
+        const out = decodeLineBuffer(Buffer.concat(stdoutChunks));
+        const err = decodeLineBuffer(Buffer.concat(stderrChunks));
+        finish(out || err ? { stdout: out, stderr: err } : { stdout: '', stderr: '' });
+      }, 200);
+    });
+    child.once('close', () => {
+      const out = decodeLineBuffer(Buffer.concat(stdoutChunks));
+      const err = decodeLineBuffer(Buffer.concat(stderrChunks));
+      finish({ stdout: out, stderr: err });
+    });
+  });
 }
 
 function parseSlotValue(raw: string): 'a' | 'b' | null {

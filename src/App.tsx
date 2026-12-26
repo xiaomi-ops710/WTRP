@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { classifyDroppedFile, inferPartitionFromPath } from './shared/dropUtils';
-import { applySerialToArgs } from './shared/serialArgs';
+import { applySerialToArgs, resolveTargetSerialForTool } from './shared/serialArgs';
 import { formatArgsForDisplay } from './shared/commandParser';
 import {
   AppConfig,
@@ -10,6 +10,7 @@ import {
   PathValidationStatus,
   ScreenId,
   SettingsTabId,
+  UpdateState,
   WipeSubView,
 } from './shared/types';
 import { BottomNav } from './components/BottomNav';
@@ -20,6 +21,7 @@ import { LogConsolePanel } from './components/LogConsolePanel';
 import { SplashScreen } from './components/SplashScreen';
 import { StatusBar } from './components/StatusBar';
 import { ToastContainer } from './components/ToastContainer';
+import { UpdateBanner } from './components/UpdateBanner';
 import { CommandConsoleProvider, useCommandConsole } from './hooks/useCommandConsole';
 import { ToastProvider, useToast } from './hooks/useToast';
 import { AiAssistantScreen } from './screens/AiAssistantScreen';
@@ -56,6 +58,17 @@ const INITIAL_DEVICE_STATUS: DeviceStatus = {
   selectedSerial: null,
 };
 
+const INITIAL_UPDATE_STATE: UpdateState = {
+  status: 'idle',
+  currentVersion: '0.2.0',
+  availableVersion: null,
+  releaseNotes: '',
+  progress: null,
+  message: '未確認',
+  checkedAt: null,
+  packaged: false,
+};
+
 interface LauncherMainProps {
   currentScreen: ScreenId;
   canGoBack: boolean;
@@ -69,6 +82,9 @@ interface LauncherMainProps {
   appVersion: string;
   saving: boolean;
   deviceStatus: DeviceStatus;
+  updateState: UpdateState;
+  updateBannerDismissed: boolean;
+  onDismissUpdateBanner: () => void;
   refreshingDevice: boolean;
   onRefreshDevice: () => void;
   onSelectDevice: (serial: string) => void;
@@ -100,6 +116,9 @@ function LauncherMain({
   appVersion,
   saving,
   deviceStatus,
+  updateState,
+  updateBannerDismissed,
+  onDismissUpdateBanner,
   refreshingDevice,
   onRefreshDevice,
   onSelectDevice,
@@ -120,6 +139,7 @@ function LauncherMain({
   const { showToast } = useToast();
   const {
     isRunning,
+    isStopping,
     lastRun,
     headerProgress,
     liveStatus,
@@ -127,6 +147,7 @@ function LauncherMain({
     isExpanded,
     setIsExpanded,
     executeAction,
+    cancelActive,
     insertPathsIntoTerminal,
     insertPathsIntoConsole,
   } = useCommandConsole();
@@ -292,7 +313,7 @@ function LauncherMain({
 
       if (info.kind === 'apk') {
         if (deviceStatus.mode === 'adb-system') {
-          const serial = deviceStatus.selectedSerial ?? deviceStatus.serial;
+          const serial = resolveTargetSerialForTool('adb', deviceStatus, config.alwaysAttachSerial);
           const apkPreview = formatArgsForDisplay(
             'adb',
             applySerialToArgs('adb', ['install', filePath], serial)
@@ -326,9 +347,8 @@ function LauncherMain({
       });
     },
     [
-      deviceStatus.mode,
-      deviceStatus.selectedSerial,
-      deviceStatus.serial,
+      config.alwaysAttachSerial,
+      deviceStatus,
       executeAction,
       insertPathsIntoConsole,
       insertPathsIntoTerminal,
@@ -459,6 +479,7 @@ function LauncherMain({
           validation={validation}
           onUpdateConfig={onUpdateConfig}
           onApplyConfigPayload={onApplyConfigPayload}
+          onRefreshDevice={onRefreshDevice}
           onPickPlatformTools={handlePickPlatformTools}
           onCopyToolsToAscii={handleCopyToolsWithToast}
           onRequestConfirm={setConfirmRequest}
@@ -473,11 +494,27 @@ function LauncherMain({
             settingsTab={settingsTab}
             headerProgress={headerProgress}
             liveStatus={liveStatus}
+            isRunning={isRunning}
+            isStopping={isStopping}
+            onStopCommand={() => void cancelActive()}
             queueCount={queueItems.length}
             onOpenQueue={() => navigate('queue')}
             onNavigateHome={navigateHome}
             onBack={handleBack}
           />
+
+          {!updateBannerDismissed &&
+            (updateState.status === 'available' || updateState.status === 'downloaded') &&
+            !(currentScreen === 'settings' && settingsTab === 'info') && (
+              <UpdateBanner
+                updateState={updateState}
+                onOpenUpdateSettings={() => {
+                  setSettingsTab('info');
+                  navigate('settings');
+                }}
+                onDismiss={onDismissUpdateBanner}
+              />
+            )}
 
           <main
             ref={mainRef}
@@ -558,9 +595,12 @@ function LauncherMain({
             configFilePath={configFilePath}
             validation={validation}
             deviceStatus={deviceStatus}
+            updateState={updateState}
             appVersion={appVersion}
             saving={saving}
             onUpdateConfig={onUpdateConfig}
+            onApplyConfigPayload={onApplyConfigPayload}
+            onRefreshDevice={onRefreshDevice}
             onSelectImageFile={(fp) => onSelectImageFile(fp)}
             onPickPlatformTools={handlePickPlatformTools}
             onPickImage={handlePickImage}
@@ -578,6 +618,10 @@ function LauncherMain({
             config={config}
             deviceStatus={deviceStatus}
             onNavigate={navigate}
+            onOpenAiSettings={() => {
+              setSettingsTab('ai');
+              navigate('settings');
+            }}
           />
         )}
 
@@ -642,6 +686,9 @@ interface LauncherImageBridgeProps {
   appVersion: string;
   saving: boolean;
   deviceStatus: DeviceStatus;
+  updateState: UpdateState;
+  updateBannerDismissed: boolean;
+  onDismissUpdateBanner: () => void;
   refreshingDevice: boolean;
   showSplash: boolean;
   onRefreshDevice: () => void;
@@ -716,17 +763,21 @@ function LauncherAppShell() {
   const [showSplash, setShowSplash] = useState(true);
   const [setupWizardActive, setSetupWizardActive] = useState(false);
 
-  const [appVersion, setAppVersion] = useState('0.1.0');
+  const [appVersion, setAppVersion] = useState('0.2.0');
   const [config, setConfig] = useState<AppConfig>(DEFAULT_CONFIG);
   const [configFilePath, setConfigFilePath] = useState('');
   const [validation, setValidation] = useState<PathValidationStatus>(INITIAL_VALIDATION);
   const [saving, setSaving] = useState(false);
 
   const [deviceStatus, setDeviceStatus] = useState<DeviceStatus>(INITIAL_DEVICE_STATUS);
+  const [updateState, setUpdateState] = useState<UpdateState>(INITIAL_UPDATE_STATE);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [refreshingDevice, setRefreshingDevice] = useState(false);
 
   const mountedRef = useRef(true);
   const statusSeqRef = useRef(0);
+  const autoUpdateTriggeredRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -758,9 +809,52 @@ function LauncherAppShell() {
         if (!payload.config.setupCompleted) {
           setSetupWizardActive(true);
         }
+        setConfigLoaded(true);
+      })
+      .catch(() => {
+        if (mountedRef.current) setConfigLoaded(true);
+      });
+  }, []);
+
+  // Subscribe once to main-process updater state events with guaranteed cleanup
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api) return;
+    let active = true;
+    void api
+      .getUpdateState?.()
+      .then((st) => {
+        if (active && st) setUpdateState(st);
       })
       .catch(() => {});
+
+    const unsubscribe = api.onUpdateState?.((st) => {
+      if (!active) return;
+      setUpdateState(st);
+      if (st.status === 'available' || st.status === 'downloaded') {
+        setUpdateBannerDismissed(false);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
   }, []);
+
+  // Silent startup update check 5s after splash finishes (only when autoCheckUpdates is ON)
+  useEffect(() => {
+    if (showSplash || setupWizardActive || !configLoaded) return;
+    if (!config.autoCheckUpdates || autoUpdateTriggeredRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      if (!mountedRef.current || autoUpdateTriggeredRef.current) return;
+      autoUpdateTriggeredRef.current = true;
+      void window.electronAPI?.checkForUpdates?.({ silent: true }).catch(() => {});
+    }, 5000);
+
+    return () => window.clearTimeout(timer);
+  }, [showSplash, setupWizardActive, configLoaded, config.autoCheckUpdates]);
 
   const refreshDeviceStatus = useCallback(async () => {
     const api = window.electronAPI;
@@ -895,6 +989,9 @@ function LauncherAppShell() {
           appVersion={appVersion}
           saving={saving}
           deviceStatus={deviceStatus}
+          updateState={updateState}
+          updateBannerDismissed={updateBannerDismissed}
+          onDismissUpdateBanner={() => setUpdateBannerDismissed(true)}
           refreshingDevice={refreshingDevice}
           showSplash={showSplash}
           onRefreshDevice={() => void refreshDeviceStatus()}

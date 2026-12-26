@@ -15,6 +15,7 @@ const LOG_STREAM_CLASSES: Record<LogStreamKind, string> = {
 export function LogConsolePanel() {
   const {
     isRunning,
+    isStopping,
     activeRun,
     lastRun,
     logs,
@@ -271,6 +272,22 @@ export function LogConsolePanel() {
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {isRunning && (
+              <button
+                type="button"
+                disabled={isStopping}
+                onClick={() => void cancelActive()}
+                aria-label="実行中コマンドを停止"
+                className="inline-flex items-center gap-1 bg-[#C62828] hover:bg-[#D32F2F] disabled:opacity-60 px-2 py-0.5 text-[10px] font-semibold text-white cursor-pointer"
+              >
+                <Icon
+                  name={isStopping ? 'progress_activity' : 'stop_circle'}
+                  size={12}
+                  className={isStopping ? 'animate-spin' : ''}
+                />
+                {isStopping ? '停止中…' : '停止'}
+              </button>
+            )}
             {hasError && (
               <button
                 type="button"
@@ -278,7 +295,7 @@ export function LogConsolePanel() {
                 className="inline-flex items-center gap-1 bg-red-600/30 border border-red-400/60 px-2 py-0.5 text-[10px] font-semibold text-red-100 hover:bg-red-600/50 cursor-pointer"
               >
                 <Icon name="auto_awesome" size={12} />
-                AIに原因を聞く
+                AIに質問
               </button>
             )}
             <button
@@ -343,12 +360,18 @@ export function LogConsolePanel() {
               <button
                 type="button"
                 onClick={() => void cancelActive()}
-                disabled={!isRunning}
+                disabled={!isRunning || isStopping}
                 aria-label="実行中コマンドを停止"
                 className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-red-300 hover:bg-red-500/20 disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer disabled:cursor-not-allowed"
               >
-                <Icon name="stop_circle" size={15} />
-                <span className="hidden min-[500px]:inline">停止</span>
+                <Icon
+                  name={isStopping ? 'progress_activity' : 'stop_circle'}
+                  size={15}
+                  className={isStopping ? 'animate-spin' : ''}
+                />
+                <span className="hidden min-[500px]:inline">
+                  {isStopping ? '停止中…' : '停止'}
+                </span>
               </button>
               <button
                 type="button"
@@ -431,7 +454,7 @@ export function LogConsolePanel() {
                 className="shrink-0 inline-flex items-center gap-1 rounded bg-[#0091EA] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#039BE5] transition-colors cursor-pointer"
               >
                 <Icon name="auto_awesome" size={14} />
-                AIに原因を聞く
+                AIに質問
               </button>
             </div>
           )}

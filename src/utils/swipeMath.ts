@@ -1,4 +1,4 @@
-export const SWIPE_CONFIRM_THRESHOLD = 0.82;
+export const SWIPE_CONFIRM_THRESHOLD = 0.8;
 
 export function computeSwipeProgress(deltaX: number, maxTravel: number): number {
   if (!Number.isFinite(maxTravel) || maxTravel <= 0) return 0;

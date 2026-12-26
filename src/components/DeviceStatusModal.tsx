@@ -1,6 +1,8 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { getModeCapabilities, getModeDisplayLabel } from '../shared/deviceFilter';
 import { ConnectionMode, DeviceStatus, ScreenId } from '../shared/types';
+import { useToast } from '../hooks/useToast';
+import { DriverUpdateGuideCard } from './DriverUpdateGuideCard';
 import { Icon } from './Icon';
 import { WtrpLogo } from './WtrpLogo';
 import { StatusIllustration } from './status-illustrations/StatusIllustration';
@@ -61,6 +63,8 @@ export function DeviceStatusModal({
   onNavigate,
   onOpenDriverDiagnostics,
 }: DeviceStatusModalProps) {
+  const { showToast } = useToast();
+  const [restartingAdb, setRestartingAdb] = useState(false);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const pressedOutsideRef = useRef(false);
@@ -109,6 +113,31 @@ export function DeviceStatusModal({
   const caps = getModeCapabilities(deviceStatus.mode);
   const showDriverBtn =
     !caps.isConnected || deviceStatus.mode === 'fastboot' || deviceStatus.mode === 'fastbootd';
+  const showRestartAdbBtn =
+    deviceStatus.toolsReady &&
+    (deviceStatus.mode === 'disconnected' ||
+      deviceStatus.mode === 'offline' ||
+      deviceStatus.mode === 'unauthorized' ||
+      caps.isAdb);
+
+  const handleRestartAdb = async () => {
+    const api = window.electronAPI;
+    if (!api?.restartAdbServer || restartingAdb) return;
+    setRestartingAdb(true);
+    try {
+      const res = await api.restartAdbServer();
+      showToast({
+        tone: res.ok ? 'success' : 'warning',
+        title: 'ADB サーバー再起動',
+        message: res.message,
+      });
+      if (res.ok) {
+        onRefresh();
+      }
+    } finally {
+      setRestartingAdb(false);
+    }
+  };
 
   return (
     <dialog
@@ -187,6 +216,22 @@ export function DeviceStatusModal({
                 再検出
               </button>
 
+              {showRestartAdbBtn && (
+                <button
+                  type="button"
+                  disabled={restartingAdb}
+                  onClick={() => void handleRestartAdb()}
+                  className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#4A4A4A] px-3 py-1.5 text-[11.5px] text-white hover:bg-[#5D5D5D] disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  <Icon
+                    name={restartingAdb ? 'progress_activity' : 'restart_alt'}
+                    size={15}
+                    className={restartingAdb ? 'animate-spin' : ''}
+                  />
+                  {restartingAdb ? '再起動中...' : 'ADB サーバー再起動'}
+                </button>
+              )}
+
               {showDriverBtn && (
                 <button
                   type="button"
@@ -229,6 +274,10 @@ export function DeviceStatusModal({
                 </button>
               )}
             </div>
+
+            {showDriverBtn && (
+              <DriverUpdateGuideCard compact onRefreshDevice={onRefresh} />
+            )}
           </div>
         </div>
       )}

@@ -1,4 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import { DEFAULT_GEMINI_MODEL_ID } from '../shared/aiModels';
+import { formatPathForTerminal } from '../shared/dropUtils';
 import {
   AiProposedAction,
   AiRiskLevel,
@@ -16,6 +18,7 @@ interface AiAssistantScreenProps {
   config: AppConfig;
   deviceStatus: DeviceStatus;
   onNavigate: (screen: ScreenId) => void;
+  onOpenAiSettings: () => void;
 }
 
 const RISK_META: Record<
@@ -43,34 +46,46 @@ const RISK_META: Record<
 };
 
 const QUICK_PROMPTS = [
+  'スロットBのみリカバリを焼くにはどんなコマンドを実行しますか？',
   '端末が認識されない時の確認手順',
-  'スロット確認後に vendor_boot を焼く手順',
   'fastboot -w の make_f2fs エラー対処',
 ];
 
 function ProposalCard({
   action,
   isRunning,
+  deviceStatus,
   onConfirmExecute,
+  onReplacePathAndExecute,
   onSendToTerminal,
   onCopy,
 }: {
   action: AiProposedAction;
   isRunning: boolean;
+  deviceStatus: DeviceStatus;
   onConfirmExecute: (action: AiProposedAction) => void;
+  onReplacePathAndExecute: (action: AiProposedAction) => Promise<void>;
   onSendToTerminal: (cmd: string) => void;
   onCopy: (cmd: string) => void;
 }) {
   const risk = RISK_META[action.effectiveRiskLevel];
+  const needsPlaceholder = Boolean(action.requiresPlaceholderReplacement);
+  const canAutoSerialReplace =
+    needsPlaceholder &&
+    (action.placeholders ?? []).length === 1 &&
+    (action.placeholders?.[0] === '<SERIAL>' || action.placeholders?.[0] === '<DEVICE_SERIAL>') &&
+    Boolean(deviceStatus.serial);
 
   return (
     <div
       className={`rounded border p-2.5 flex flex-col gap-2 ${
         !action.valid
           ? 'border-red-500/50 bg-red-950/25'
-          : action.effectiveRiskLevel === 'high'
-            ? 'border-red-500/40 bg-[#231919]'
-            : 'border-neutral-700 bg-[#1B1F23]'
+          : needsPlaceholder
+            ? 'border-amber-500/45 bg-[#231F18]'
+            : action.effectiveRiskLevel === 'high'
+              ? 'border-red-500/40 bg-[#231919]'
+              : 'border-neutral-700 bg-[#1B1F23]'
       }`}
     >
       <div className="flex items-start justify-between gap-2">
@@ -104,6 +119,16 @@ function ProposalCard({
         </div>
       )}
 
+      {action.valid && needsPlaceholder && (
+        <div className="rounded bg-sky-950/45 border border-sky-500/45 px-2 py-1.5 text-[10.5px] text-sky-100 flex items-start gap-1.5">
+          <Icon name="edit_note" size={14} className="text-[#40C4FF] shrink-0 mt-0.5" />
+          <span>
+            {action.placeholderNotice ??
+              'ファイルパスまたはシリアルが未入力（マスク済み）のため、実値へ置き換えてから実行してください。'}
+          </span>
+        </div>
+      )}
+
       {action.warning && (
         <div className="rounded bg-amber-950/35 border border-amber-500/35 px-2 py-1.5 text-[10.5px] text-amber-200 flex items-start gap-1.5">
           <Icon name="warning" size={14} className="text-amber-300 shrink-0 mt-0.5" />
@@ -112,29 +137,41 @@ function ProposalCard({
       )}
 
       <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => onConfirmExecute(action)}
-          title="確認スワイプ後に実行"
-          disabled={!action.valid || isRunning}
-          className={`twrp-chamfer-sm inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-            action.effectiveRiskLevel === 'high'
-              ? 'bg-[#D32F2F] hover:bg-[#E53935]'
-              : 'bg-[#0091EA] hover:bg-[#039BE5]'
-          }`}
-        >
-          <Icon name="play_arrow" size={14} />
-          実行
-        </button>
+        {needsPlaceholder ? (
+          <button
+            type="button"
+            onClick={() => void onReplacePathAndExecute(action)}
+            disabled={!action.valid || isRunning}
+            className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#0091EA] hover:bg-[#039BE5] px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Icon name={canAutoSerialReplace ? 'play_arrow' : 'folder_open'} size={14} />
+            {canAutoSerialReplace ? 'シリアルを補完して実行' : 'パスを選択'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onConfirmExecute(action)}
+            title="確認スワイプ後に実行"
+            disabled={!action.valid || isRunning}
+            className={`twrp-chamfer-sm inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+              action.effectiveRiskLevel === 'high'
+                ? 'bg-[#D32F2F] hover:bg-[#E53935]'
+                : 'bg-[#0091EA] hover:bg-[#039BE5]'
+            }`}
+          >
+            <Icon name="play_arrow" size={14} />
+            実行
+          </button>
+        )}
 
         <button
           type="button"
           onClick={() => onSendToTerminal(action.command)}
-          title="Terminal 入力欄に送る"
+          title="Terminal 入力欄で編集"
           className="twrp-chamfer-sm inline-flex items-center gap-1 border border-neutral-600 bg-[#262626] px-2.5 py-1.5 text-[11px] font-medium text-neutral-100 hover:bg-neutral-700 transition-colors cursor-pointer"
         >
           <Icon name="terminal" size={14} />
-          Terminal
+          {needsPlaceholder ? 'Terminal で編集' : 'Terminal'}
         </button>
 
         <button
@@ -154,12 +191,14 @@ function ProposalCard({
 export function AiAssistantScreen({
   config,
   deviceStatus,
-  onNavigate,
+  onOpenAiSettings,
 }: AiAssistantScreenProps) {
   const { showToast } = useToast();
   const {
     isRunning,
     aiErrorContext,
+    pendingAiRequest,
+    consumePendingAiRequest,
     aiMessages,
     aiSending,
     clearAiErrorContext,
@@ -174,16 +213,30 @@ export function AiAssistantScreen({
     last4: '',
     encryptionAvailable: true,
   });
+  const [keyStatusLoaded, setKeyStatusLoaded] = useState(false);
   const [inputText, setInputText] = useState('');
+  // Manual questions do NOT attach past logs by default
+  const [attachRecentLogs, setAttachRecentLogs] = useState(false);
+
   const feedEndRef = useRef<HTMLDivElement | null>(null);
-  const autoAnalyzedRunIdRef = useRef<string | null>(null);
+  const processedRequestIdRef = useRef<string | null>(null);
   const inputId = useId();
 
   useEffect(() => {
     let active = true;
-    void window.electronAPI?.getGeminiKeyStatus().then((status) => {
-      if (active && status) setKeyStatus(status);
-    });
+    const api = window.electronAPI;
+    if (!api?.getGeminiKeyStatus) {
+      setKeyStatusLoaded(true);
+      return;
+    }
+    void api
+      .getGeminiKeyStatus()
+      .then((status) => {
+        if (active && status) setKeyStatus(status);
+      })
+      .finally(() => {
+        if (active) setKeyStatusLoaded(true);
+      });
     return () => {
       active = false;
     };
@@ -193,25 +246,44 @@ export function AiAssistantScreen({
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [aiMessages, aiSending]);
 
-  const isReady = keyStatus.configured && Boolean(config.geminiModel.trim());
+  const effectiveModel = config.geminiModel.trim() || DEFAULT_GEMINI_MODEL_ID;
+  const isReady = keyStatus.configured && Boolean(effectiveModel);
 
-  // Optional auto-analyze when navigated via "AIに原因を聞く"
+  // StrictMode-safe, single-consumption handoff for every "AIに質問" entry point
   useEffect(() => {
-    if (
-      config.aiAutoAnalyzeOnError &&
-      isReady &&
-      aiErrorContext &&
-      !aiSending &&
-      autoAnalyzedRunIdRef.current !== aiErrorContext.runId
-    ) {
-      autoAnalyzedRunIdRef.current = aiErrorContext.runId;
-      void sendAiMessage(
-        `直前に発生したエラー「${aiErrorContext.command}」（終了コード: ${aiErrorContext.exitCode ?? '不明'}）の原因を分析し、安全な確認手順と対処コマンドを提案してください。`,
-        deviceStatus,
-        { includeErrorContext: true }
-      );
+    if (!keyStatusLoaded || !pendingAiRequest) return;
+    if (processedRequestIdRef.current === pendingAiRequest.id) return;
+
+    processedRequestIdRef.current = pendingAiRequest.id;
+    const req = pendingAiRequest;
+    consumePendingAiRequest(req.id);
+
+    if (!keyStatus.configured) {
+      showToast({
+        tone: 'warning',
+        title: 'Gemini API キーが未設定です',
+        message: 'Settings の AI 設定から API キーを保存してから実行してください。',
+      });
+      return;
     }
-  }, [config.aiAutoAnalyzeOnError, isReady, aiErrorContext, aiSending, deviceStatus, sendAiMessage]);
+
+    if (req.autoSend && !aiSending) {
+      void sendAiMessage(req.prompt, deviceStatus, {
+        attachLogs: req.attachLogs,
+        mode: req.mode,
+        errorContextOverride: req.errorContext ?? null,
+      });
+    }
+  }, [
+    keyStatusLoaded,
+    keyStatus.configured,
+    pendingAiRequest,
+    consumePendingAiRequest,
+    aiSending,
+    deviceStatus,
+    sendAiMessage,
+    showToast,
+  ]);
 
   const handleCopyCommand = async (cmd: string) => {
     try {
@@ -222,6 +294,56 @@ export function AiAssistantScreen({
     }
   };
 
+  const handleReplacePathAndExecute = async (action: AiProposedAction) => {
+    let resolvedCmd = action.command;
+    const placeholders = action.placeholders ?? [];
+
+    // Replace <SERIAL> automatically if device serial is known
+    if (
+      (placeholders.includes('<SERIAL>') || placeholders.includes('<DEVICE_SERIAL>')) &&
+      deviceStatus.serial
+    ) {
+      resolvedCmd = resolvedCmd.replace(/<(?:SERIAL|DEVICE_SERIAL)>/gi, deviceStatus.serial);
+    }
+
+    // If path placeholders remain, prompt user with native file picker
+    if (/<(?:USER_PATH|USER|USERNAME|FILE|FILE_PATH|IMAGE|IMAGE_PATH|IMG_PATH|ZIP_PATH|ROM_ZIP|APK_PATH|PATH)>/i.test(resolvedCmd)) {
+      const lower = resolvedCmd.toLowerCase();
+      const kind: 'img' | 'zip' = lower.includes('sideload') || lower.includes('.zip') ? 'zip' : 'img';
+      const picked = await window.electronAPI?.pickFile(kind);
+      if (!picked) {
+        return;
+      }
+      const formatted = formatPathForTerminal(picked);
+      // Replace full path segment containing <USER_PATH> or standalone file placeholder
+      if (/[A-Za-z]:\\[^\s"'<>]*<USER_PATH>[^\s"']*/i.test(resolvedCmd)) {
+        resolvedCmd = resolvedCmd.replace(
+          /"?[A-Za-z]:\\[^\s"'<>]*<USER_PATH>[^\s"']*"?/gi,
+          formatted
+        );
+      } else {
+        resolvedCmd = resolvedCmd.replace(
+          /"?<(?:USER_PATH|USER|USERNAME|FILE|FILE_PATH|IMAGE|IMAGE_PATH|IMG_PATH|ZIP_PATH|ROM_ZIP|APK_PATH|PATH)>"?/gi,
+          formatted
+        );
+      }
+    }
+
+    // If any unknown placeholder still remains, send to Terminal for direct editing
+    if (/<[A-Z0-9_]+>/.test(resolvedCmd)) {
+      sendToTerminal(resolvedCmd);
+      return;
+    }
+
+    executeAiProposedCommand({
+      ...action,
+      command: resolvedCmd,
+      requiresPlaceholderReplacement: false,
+      placeholders: undefined,
+      placeholderNotice: undefined,
+    });
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!inputText.trim() || aiSending) return;
@@ -229,35 +351,44 @@ export function AiAssistantScreen({
       showToast({
         tone: 'warning',
         title: 'Gemini 設定が未完了です',
-        message: 'Settings 画面で API キーと使用モデルを設定してください。',
-        action: { label: 'Settings を開く', onClick: () => onNavigate('settings') },
+        message: 'Settings 画面で API キーを設定してください。',
+        action: { label: 'AI 設定を開く', onClick: onOpenAiSettings },
         durationMs: 5500,
       });
       return;
     }
     const text = inputText;
     setInputText('');
-    await sendAiMessage(text, deviceStatus, { includeErrorContext: Boolean(aiErrorContext) });
+    await sendAiMessage(text, deviceStatus, {
+      attachLogs: attachRecentLogs,
+      mode: attachRecentLogs ? 'troubleshooting' : undefined,
+    });
   };
 
   const handleAnalyzeError = () => {
     if (!aiErrorContext || aiSending) return;
     if (!isReady) {
-      onNavigate('settings');
+      onOpenAiSettings();
       return;
     }
-    autoAnalyzedRunIdRef.current = aiErrorContext.runId;
     void sendAiMessage(
       `直前に発生したエラー「${aiErrorContext.command}」（終了コード: ${aiErrorContext.exitCode ?? '不明'}）の原因を分析し、安全な確認手順と対処コマンドを提案してください。`,
       deviceStatus,
-      { includeErrorContext: true }
+      {
+        attachLogs: true,
+        mode: 'troubleshooting',
+        errorContextOverride: aiErrorContext,
+      }
     );
   };
 
   const handleFeedbackToAi = (exec: Extract<(typeof aiMessages)[number], { role: 'execution' }>) => {
     if (!isReady || aiSending) return;
-    const prompt = `先ほど提案されたコマンド「${exec.command}」を実行しました。\n結果: 終了コード ${exec.exitCode ?? '不明'} (${exec.cancelled ? '停止' : exec.hasError ? 'エラーあり' : '正常終了'})\n出力抜粋:\n${exec.excerpt || '(出力なし)'}\n\nこの結果を踏まえて、原因や次に取るべき手順を教えてください。`;
-    void sendAiMessage(prompt, deviceStatus);
+    const prompt = `先ほど提案されたコマンド「${exec.command}」を実行しました。\n結果: 終了コード ${exec.exitCode ?? '不明'} (${exec.cancelled ? '停止' : exec.hasError ? 'エラーあり' : '正常終了'})\n出力抜粋:\n${exec.excerpt || '(出力なし)'}\n\nこの結果を踏まえて、次に取るべき手順を教えてください。`;
+    void sendAiMessage(prompt, deviceStatus, {
+      attachLogs: exec.hasError,
+      mode: exec.hasError ? 'troubleshooting' : 'command_help',
+    });
   };
 
   return (
@@ -273,7 +404,7 @@ export function AiAssistantScreen({
             }`}
           >
             <Icon name={isReady ? 'check_circle' : 'warning'} size={13} />
-            {isReady ? config.geminiModel : 'API 未設定'}
+            {isReady ? effectiveModel : 'API 未設定'}
           </span>
           <span
             className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 ${
@@ -291,11 +422,11 @@ export function AiAssistantScreen({
           {!isReady && (
             <button
               type="button"
-              onClick={() => onNavigate('settings')}
+              onClick={onOpenAiSettings}
               className="inline-flex items-center gap-1 rounded bg-[#0091EA] px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-[#039BE5] cursor-pointer"
             >
               <Icon name="settings" size={13} />
-              設定
+              AI 設定
             </button>
           )}
           {aiMessages.length > 0 && (
@@ -313,6 +444,29 @@ export function AiAssistantScreen({
 
       {/* Scrollable chat feed */}
       <div className="flex-1 min-h-0 overflow-y-auto twrp-scroll p-3 flex flex-col gap-3">
+        {/* Unconfigured API key CTA banner */}
+        {keyStatusLoaded && !keyStatus.configured && (
+          <div className="border border-amber-500/55 bg-amber-950/30 p-3 flex flex-col gap-2 text-xs">
+            <div className="flex items-center gap-1.5 text-amber-200 font-semibold">
+              <Icon name="key" size={16} className="text-amber-300 shrink-0" />
+              <span>Gemini API キーが未設定です</span>
+            </div>
+            <p className="text-[11px] text-amber-100/90 leading-relaxed">
+              Settings の「AI / Gemini 設定」タブで API キーを暗号化保存すると、エラー診断やコマンド相談が利用できます（推奨モデル: {DEFAULT_GEMINI_MODEL_ID}）。
+            </p>
+            <div>
+              <button
+                type="button"
+                onClick={onOpenAiSettings}
+                className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#0091EA] px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-[#039BE5] cursor-pointer"
+              >
+                <Icon name="settings" size={14} />
+                Settings（AI 設定）を開く
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Error handoff card */}
         {aiErrorContext && (
           <div className="rounded border border-red-500/45 bg-red-950/25 p-3 flex flex-col gap-2">
@@ -368,7 +522,7 @@ export function AiAssistantScreen({
                 className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#0091EA] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#039BE5] disabled:opacity-50 cursor-pointer"
               >
                 <Icon name="auto_awesome" size={14} />
-                {isReady ? 'AI で解析' : 'API 設定'}
+                {isReady ? 'AI で解析' : 'AI 設定を開く'}
               </button>
             </div>
           </div>
@@ -419,10 +573,30 @@ export function AiAssistantScreen({
             return (
               <div
                 key={msg.id}
-                className="rounded border border-red-500/45 bg-red-950/35 px-3 py-2 text-xs text-red-200 flex items-start gap-2"
+                className="rounded border border-red-500/45 bg-red-950/35 px-3 py-2 text-xs text-red-200 flex flex-col gap-2"
               >
-                <Icon name="error" size={16} className="text-red-400 shrink-0 mt-0.5" />
-                <span className="break-words">{msg.text}</span>
+                <div className="flex items-start gap-2">
+                  <Icon name="error" size={16} className="text-red-400 shrink-0 mt-0.5" />
+                  <span className="break-words">{msg.text}</span>
+                </div>
+                {msg.retryPrompt && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={aiSending || !isReady}
+                      onClick={() =>
+                        void sendAiMessage(msg.retryPrompt!, deviceStatus, {
+                          attachLogs: msg.retryAttachLogs,
+                          mode: msg.retryMode,
+                        })
+                      }
+                      className="twrp-chamfer-sm inline-flex items-center gap-1 bg-[#0091EA] px-2.5 py-1 text-[10.5px] font-semibold text-white hover:bg-[#039BE5] disabled:opacity-45 cursor-pointer"
+                    >
+                      <Icon name="refresh" size={13} />
+                      再送信
+                    </button>
+                  </div>
+                )}
               </div>
             );
           }
@@ -483,23 +657,31 @@ export function AiAssistantScreen({
 
           // Assistant structured response
           const { response } = msg;
+          const showEstimatedCause =
+            response.responseType === 'troubleshooting' &&
+            Boolean(response.estimatedCause && response.estimatedCause.trim());
+
           return (
             <div
               key={msg.id}
+              data-ai-response-type={response.responseType}
               className="rounded-lg rounded-tl-none border border-neutral-800 bg-[#232323] p-3 flex flex-col gap-2.5 text-xs text-neutral-100"
             >
               <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-400">
                 <span className="flex items-center gap-1 font-medium text-[#40C4FF]">
                   <Icon name="auto_awesome" size={13} />
-                  Gemini ({msg.modelUsed ?? config.geminiModel})
+                  Gemini ({msg.modelUsed ?? effectiveModel})
                 </span>
                 {msg.maskedApplied && <span>マスク</span>}
               </div>
 
-              {response.rootCause && (
-                <div className="rounded bg-amber-950/30 border border-amber-500/35 px-2.5 py-1.5 text-[11px]">
+              {showEstimatedCause && (
+                <div
+                  data-ai-estimated-cause="true"
+                  className="rounded bg-amber-950/30 border border-amber-500/35 px-2.5 py-1.5 text-[11px]"
+                >
                   <span className="font-semibold text-amber-300">推定原因: </span>
-                  <span className="text-amber-100">{response.rootCause}</span>
+                  <span className="text-amber-100">{response.estimatedCause}</span>
                 </div>
               )}
 
@@ -514,7 +696,9 @@ export function AiAssistantScreen({
                       key={`${msg.id}-act-${idx}`}
                       action={act}
                       isRunning={isRunning}
+                      deviceStatus={deviceStatus}
                       onConfirmExecute={executeAiProposedCommand}
+                      onReplacePathAndExecute={handleReplacePathAndExecute}
                       onSendToTerminal={sendToTerminal}
                       onCopy={(cmd) => void handleCopyCommand(cmd)}
                     />
@@ -546,39 +730,54 @@ export function AiAssistantScreen({
         <div ref={feedEndRef} />
       </div>
 
-      {/* Multi-turn IME-safe composer */}
+      {/* Multi-turn IME-safe composer with opt-in "直近ログを添付" toggle (default OFF) */}
       <form
         onSubmit={(e) => void handleSend(e)}
-        className="shrink-0 border-t border-neutral-800 bg-[#1B1B1B] p-2.5 flex items-end gap-2"
+        className="shrink-0 border-t border-neutral-800 bg-[#1B1B1B] p-2.5 flex flex-col gap-1.5"
       >
-        <label htmlFor={inputId} className="visually-hidden">
-          AI Assistant への質問入力
-        </label>
-        <textarea
-          id={inputId}
-          rows={2}
-          value={inputText}
-          onChange={(e) => setInputText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              void handleSend();
-            }
-          }}
-          placeholder={
-            isReady ? '質問を入力...' : 'Settings で API を設定'
-          }
-          className="flex-1 min-w-0 rounded border border-neutral-700 bg-[#121212] px-3 py-2 text-xs text-neutral-100 placeholder:text-neutral-500 resize-none leading-relaxed"
-        />
-        <button
-          type="submit"
-          disabled={aiSending || !inputText.trim()}
-          className="inline-flex items-center gap-1 rounded bg-[#0091EA] px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-[#039BE5] disabled:opacity-45 shrink-0 cursor-pointer"
-        >
-          <Icon name="send" size={15} />
-          送信
-        </button>
+        <div className="flex items-center justify-between gap-2 text-[10.5px] text-neutral-400">
+          <label className="inline-flex items-center gap-1.5 cursor-pointer hover:text-neutral-200">
+            <input
+              type="checkbox"
+              checked={attachRecentLogs}
+              onChange={(e) => setAttachRecentLogs(e.target.checked)}
+              className="twrp-checkbox !w-3.5 !h-3.5"
+            />
+            <span>直近ログを添付</span>
+          </label>
+          <span className="truncate text-[10px] text-neutral-500">
+            {attachRecentLogs ? 'エラー・直近ログを含めて送信' : '質問のみ送信（過去ログ非添付）'}
+          </span>
+        </div>
+
+        <div className="flex items-end gap-2">
+          <label htmlFor={inputId} className="visually-hidden">
+            AI Assistant への質問入力
+          </label>
+          <textarea
+            id={inputId}
+            rows={2}
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                void handleSend();
+              }
+            }}
+            placeholder={isReady ? '質問を入力...' : 'Settings で API を設定'}
+            className="flex-1 min-w-0 rounded border border-neutral-700 bg-[#121212] px-3 py-2 text-xs text-neutral-100 placeholder:text-neutral-500 resize-none leading-relaxed"
+          />
+          <button
+            type="submit"
+            disabled={aiSending || !inputText.trim()}
+            className="inline-flex items-center gap-1 rounded bg-[#0091EA] px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-[#039BE5] disabled:opacity-45 shrink-0 cursor-pointer"
+          >
+            <Icon name="send" size={15} />
+            送信
+          </button>
+        </div>
       </form>
     </section>
   );

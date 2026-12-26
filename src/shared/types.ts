@@ -49,6 +49,8 @@ export interface AppConfig {
   geminiModel: string;
   aiMaskSensitiveData: boolean;
   aiAutoAnalyzeOnError: boolean;
+  alwaysAttachSerial: boolean;
+  autoCheckUpdates: boolean;
   toastDurationMs: number;
   errorToastDurationMs: number;
   showOnScreenKeyboard: boolean;
@@ -174,6 +176,7 @@ export interface CommandRunRecord {
   cancelled: boolean;
   hasError: boolean;
   errorSummary: string | null;
+  errorHint?: string | null;
   tempOverriddenTo?: string | null;
   logs: LogEntry[];
 }
@@ -215,6 +218,7 @@ export type CommandEvent =
       cancelled: boolean;
       hasError: boolean;
       errorSummary: string | null;
+      errorHint?: string | null;
       tempOverriddenTo?: string | null;
     };
 
@@ -340,6 +344,107 @@ export interface DriverDeviceEntry {
   statusLabel: string;
 }
 
+export interface PlatformToolsInstallOptions {
+  addToUserPath?: boolean;
+}
+
+export type PlatformToolsInstallPhase =
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'configuring'
+  | 'path'
+  | 'starting-adb'
+  | 'done'
+  | 'cancelled'
+  | 'error';
+
+export interface PlatformToolsInstallProgress {
+  phase: PlatformToolsInstallPhase;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  message: string;
+}
+
+export interface PlatformToolsInstallResult {
+  ok: boolean;
+  cancelled?: boolean;
+  installedDir?: string;
+  adbVersion?: string | null;
+  fastbootVersion?: string | null;
+  hasNonAscii?: boolean;
+  pathUpdated?: boolean;
+  pathMessage?: string;
+  previousUserPath?: string;
+  configPayload?: ConfigPayload;
+  message: string;
+}
+
+export interface WindowsUpdateDriverEntry {
+  updateId: string;
+  title: string;
+  description: string;
+  manufacturer: string;
+  model: string;
+  driverClass: string;
+  date: string;
+}
+
+export interface WindowsUpdateDriverCheckResult {
+  ok: boolean;
+  updates: WindowsUpdateDriverEntry[];
+  totalPendingDrivers: number;
+  checkedAt: number;
+  message: string;
+}
+
+export interface WindowsUpdateDriverInstallResult {
+  ok: boolean;
+  canceled?: boolean;
+  installedCount: number;
+  message: string;
+}
+
+export interface AdbServerRestartResult {
+  ok: boolean;
+  message: string;
+}
+
+export type UpdateStatusPhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+export interface UpdateProgressInfo {
+  percent: number;
+  transferred: number;
+  total: number;
+  bytesPerSecond: number;
+}
+
+export interface UpdateState {
+  status: UpdateStatusPhase;
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseNotes: string;
+  progress: UpdateProgressInfo | null;
+  message: string;
+  checkedAt: number | null;
+  packaged: boolean;
+  silent?: boolean;
+}
+
+export interface UpdateActionResult {
+  ok: boolean;
+  state: UpdateState;
+  message: string;
+}
+
 export interface DriverCheckResult {
   ok: boolean;
   devices: DriverDeviceEntry[];
@@ -348,6 +453,7 @@ export interface DriverCheckResult {
   ignoredDevices: DriverDeviceEntry[];
   checkedAt: number;
   message: string;
+  source?: 'pnputil' | 'cim' | 'none';
 }
 
 export interface FastbootSlotDetail {
@@ -444,6 +550,8 @@ export interface GeminiModelInfo {
 export interface GeminiModelsResult {
   ok: boolean;
   models: GeminiModelInfo[];
+  migratedFrom?: string | null;
+  effectiveModel?: string;
   message?: string;
 }
 
@@ -454,6 +562,7 @@ export interface GeminiTestResult {
 }
 
 export type AiRiskLevel = 'low' | 'medium' | 'high';
+export type AiResponseType = 'command_help' | 'troubleshooting' | 'qa';
 
 export interface AiProposedAction {
   title: string;
@@ -464,9 +573,14 @@ export interface AiProposedAction {
   warning: string;
   valid: boolean;
   invalidReason?: string;
+  requiresPlaceholderReplacement?: boolean;
+  placeholders?: string[];
+  placeholderNotice?: string;
 }
 
 export interface AiStructuredResponse {
+  responseType: AiResponseType;
+  estimatedCause: string | null;
   explanation: string;
   rootCause: string;
   proposedActions: AiProposedAction[];
@@ -482,12 +596,28 @@ export interface AiChatRequest {
   messages: AiChatHistoryMessage[];
   deviceStatus: DeviceStatus;
   errorContext?: AiErrorContext | null;
+  attachLogs?: boolean;
+  mode?: AiResponseType;
+}
+
+export interface PendingAiRequest {
+  id: string;
+  prompt: string;
+  command?: string;
+  exitCode?: number | null;
+  stdoutTail?: string;
+  stderrTail?: string;
+  autoSend: boolean;
+  mode: AiResponseType;
+  attachLogs: boolean;
+  errorContext?: AiErrorContext | null;
 }
 
 export interface AiChatResult {
   ok: boolean;
   response?: AiStructuredResponse;
   modelUsed?: string;
+  migratedFrom?: string | null;
   maskedApplied?: boolean;
   message?: string;
 }
@@ -529,7 +659,17 @@ export interface ElectronAPI {
   saveLogcat: () => Promise<LogcatSaveResult>;
   extractAiLog: (kind: AiLogExtractKind) => Promise<AiLogExtractResult>;
   checkWindowsDrivers: () => Promise<DriverCheckResult>;
+  checkWindowsUpdateDrivers: () => Promise<WindowsUpdateDriverCheckResult>;
+  openWindowsUpdateOptionalUpdates: () => Promise<{ ok: boolean; message?: string }>;
+  installWindowsUpdateDrivers: (updateIds: string[]) => Promise<WindowsUpdateDriverInstallResult>;
   openDeviceManager: () => Promise<{ ok: boolean; message?: string }>;
+  restartAdbServer: () => Promise<AdbServerRestartResult>;
+  installPlatformTools: (options?: PlatformToolsInstallOptions) => Promise<PlatformToolsInstallResult>;
+  installPlatformToolsFromZip: (zipPath: string, options?: PlatformToolsInstallOptions) => Promise<PlatformToolsInstallResult>;
+  cancelPlatformToolsInstall: () => Promise<{ ok: boolean }>;
+  onPlatformToolsInstallProgress: (listener: (progress: PlatformToolsInstallProgress) => void) => () => void;
+  pickPlatformToolsZip: () => Promise<string | null>;
+  openPlatformToolsDocs: () => Promise<{ ok: boolean; message?: string }>;
   setupInitStorage: () => Promise<SetupInitStorageResult>;
   setupPrepareTemp: () => Promise<SetupTempResult>;
   setupDetectTools: () => Promise<SetupToolsResult>;
@@ -540,6 +680,12 @@ export interface ElectronAPI {
   testGeminiConnection: (modelOverride?: string) => Promise<GeminiTestResult>;
   sendAiChat: (request: AiChatRequest) => Promise<AiChatResult>;
   getAppVersion: () => Promise<string>;
+  getUpdateState: () => Promise<UpdateState>;
+  checkForUpdates: (options?: { silent?: boolean }) => Promise<UpdateActionResult>;
+  downloadUpdate: () => Promise<UpdateActionResult>;
+  installUpdate: (options?: { queueRunning?: boolean }) => Promise<UpdateActionResult>;
+  openReleasePage: () => Promise<{ ok: boolean; message?: string }>;
+  onUpdateState: (listener: (state: UpdateState) => void) => () => void;
   minimizeWindow: () => Promise<void>;
   toggleMaximizeWindow: () => Promise<boolean>;
   closeWindow: () => Promise<void>;
@@ -553,9 +699,11 @@ export const DEFAULT_CONFIG: AppConfig = {
   romZipPath: '',
   targetPartition: 'recovery',
   targetSlot: 'none',
-  geminiModel: '',
+  geminiModel: 'gemini-helium',
   aiMaskSensitiveData: true,
   aiAutoAnalyzeOnError: false,
+  alwaysAttachSerial: false,
+  autoCheckUpdates: true,
   toastDurationMs: 3500,
   errorToastDurationMs: 7000,
   showOnScreenKeyboard: false,
@@ -580,7 +728,7 @@ export const SLOT_OPTIONS: readonly {
   label: string;
   description: string;
 }[] = [
-  { value: 'none', label: '指定なし', description: '端末のアクティブスロット / 非A/Bパーティションへ自動適用' },
-  { value: 'a', label: 'Slot A', description: '--slot=a を明示指定して書き込み' },
-  { value: 'b', label: 'Slot B', description: '--slot=b を明示指定して書き込み' },
+  { value: 'none', label: '自動', description: '端末のアクティブスロット / 非A/Bパーティションへ自動適用' },
+  { value: 'a', label: 'Slot A', description: '<partition>_a を指定して書き込み' },
+  { value: 'b', label: 'Slot B', description: '<partition>_b を指定して書き込み' },
 ];

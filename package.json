@@ -1,7 +1,7 @@
 {
   "name": "wtrp",
   "productName": "WTRP",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WTRP — Windows Terminal Recovery Project",
   "private": true,
   "main": "dist-electron/electron/main.js",
@@ -13,12 +13,20 @@
     "start": "electron .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "generate-icons": "electron scripts/generate-icons.cjs",
-    "dist:win": "npm run build && electron-builder --win nsis --x64",
+    "dist:win": "npm run build && electron-builder --win nsis --x64 --publish never",
     "hash:win": "powershell -NoProfile -Command \"Get-ChildItem release\\WTRP-Setup-*.exe | ForEach-Object { $h = Get-FileHash $_.FullName -Algorithm SHA256; Write-Output ($h.Hash + '  ' + $_.Name) }\""
   },
   "build": {
     "appId": "com.wtrp.app",
     "productName": "WTRP",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "xiaomi-ops710",
+        "repo": "WTRP",
+        "releaseType": "release"
+      }
+    ],
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -73,6 +81,7 @@
     }
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "material-symbols": "latest",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

@@ -9,8 +9,11 @@ import {
   CommandEvent,
   DeviceStatus,
   ExternalCmdRequest,
+  PlatformToolsInstallOptions,
+  PlatformToolsInstallProgress,
+  UpdateState,
 } from '../src/shared/types';
-import { shouldAttachSerial } from '../src/shared/serialArgs';
+import { resolveTargetSerialForTool, shouldAttachSerial } from '../src/shared/serialArgs';
 
 // Step 3 Note: Gemini API keys are encrypted with Electron safeStorage (per-user DPAPI)
 // inside electron/secrets.ts regardless of which userData directory is used.
@@ -28,7 +31,13 @@ import {
   validateConfigPaths,
 } from './config';
 import { detectDeviceStatus, fetchDetailedDeviceInfo } from './device';
-import { checkWindowsDrivers, openDeviceManager } from './drivers';
+import {
+  checkWindowsDrivers,
+  checkWindowsUpdateDrivers,
+  installWindowsUpdateDrivers,
+  openDeviceManager,
+  openWindowsUpdateOptionalUpdates,
+} from './drivers';
 import {
   addFavorite,
   deleteFavorite,
@@ -38,12 +47,19 @@ import {
 } from './favorites';
 import { clearAllHistory, deleteHistoryEntry, loadHistory } from './history';
 import {
+  cancelPlatformToolsInstall,
+  downloadAndInstallPlatformTools,
+  installPlatformToolsFromLocalZip,
+  openPlatformToolsDocs,
+} from './platformToolsInstaller';
+import {
   cancelActiveCommand,
   cleanupStaleTempBats,
   extractAiLog,
   getRecentRuns,
   isCommandRunning,
   launchExternalCmd,
+  restartAdbServer,
   saveLogcatToFile,
   sendStdinToActiveCommand,
   startInAppCommand,
@@ -59,8 +75,10 @@ import {
   runSetupInitStorage,
   runSetupPrepareTemp,
 } from './setup';
+import { initAppUpdater, UpdaterController } from './updater';
 
 let mainWindow: BrowserWindow | null = null;
+let appUpdaterController: UpdaterController | null = null;
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
 
 let selectedSerial: string | null = null;
@@ -85,6 +103,40 @@ function emitCommandEvent(event: CommandEvent): void {
     mainWindow.webContents.send('command:event', event);
   }
 }
+
+function emitToolsInstallProgress(progress: PlatformToolsInstallProgress): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('tools:install-progress', progress);
+  }
+}
+
+function emitUpdateState(state: UpdateState): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('updater:state', state);
+  }
+}
+
+function appendCrashLog(kind: string, err: unknown): void {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    const logPath = path.join(dir, 'crash.log');
+    const detail =
+      err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ''}` : String(err);
+    const entry = `[${new Date().toISOString()}] [${kind}] ${detail}\n\n`;
+    fs.appendFileSync(logPath, entry, 'utf8');
+  } catch {
+    // Never throw inside global crash guard
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  appendCrashLog('uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  appendCrashLog('unhandledRejection', reason);
+});
 
 function resolveAppIconPath(): string | undefined {
   const candidates = [
@@ -194,7 +246,12 @@ function registerIpcHandlers(): void {
         message: 'Gemini API キーが未設定です。先に API キーを保存してください。',
       };
     }
-    return listGeminiModels(apiKey);
+    const config = loadConfig();
+    const res = await listGeminiModels(apiKey, globalThis.fetch, config.geminiModel);
+    if (res.ok && res.effectiveModel && res.migratedFrom) {
+      updateConfigPayload({ geminiModel: res.effectiveModel });
+    }
+    return res;
   });
 
   ipcMain.handle('ai:test-connection', async (_event, modelOverride?: string) => {
@@ -223,13 +280,17 @@ function registerIpcHandlers(): void {
     }
     const config = loadConfig();
     const validation = validateConfigPaths(config);
-    return sendGeminiChat({
+    const res = await sendGeminiChat({
       apiKey,
       config,
       validation,
       request,
       recentRuns: getRecentRuns(),
     });
+    if (res.ok && res.migratedFrom && res.modelUsed) {
+      updateConfigPayload({ geminiModel: res.modelUsed });
+    }
+    return res;
   });
 
   ipcMain.handle('dialog:pick-folder', async (_event, title?: string) => {
@@ -342,22 +403,46 @@ function registerIpcHandlers(): void {
     return fetchDetailedDeviceInfo(config, lastDeviceStatus);
   });
 
+  const getActionTool = (action: CommandAction): 'adb' | 'fastboot' | 'mixed' => {
+    switch (action.type) {
+      case 'install-sideload':
+      case 'adb-reboot-sideload':
+      case 'device-adb-devices':
+      case 'device-adb-props':
+        return 'adb';
+      case 'reboot':
+        return action.transport;
+      case 'custom':
+        return action.tool;
+      case 'device-versions':
+        return 'mixed';
+      default:
+        return 'fastboot';
+    }
+  };
+
+  const countSameTransport = (tool: 'adb' | 'fastboot'): number => {
+    return (lastDeviceStatus.devices ?? []).filter((d) => d.transport === tool).length;
+  };
+
   const requireSelectedIfMulti = (tool: 'adb' | 'fastboot', args: string[]): string | null => {
-    if (lastDeviceStatus.devices.length >= 2 && !selectedSerial && shouldAttachSerial(tool, args)) {
+    if (countSameTransport(tool) >= 2 && !selectedSerial && shouldAttachSerial(tool, args)) {
       return '複数端末が接続されています。対象端末を選択してから実行してください。';
     }
     return null;
   };
 
   ipcMain.handle('command:run', async (_event, action: CommandAction) => {
+    const config = loadConfig();
+    const tool = getActionTool(action);
     if (action.type === 'custom') {
       const guard = requireSelectedIfMulti(action.tool, action.args);
       if (guard) return { ok: false, code: 'INVALID_COMMAND', message: guard };
     } else if (
+      tool !== 'mixed' &&
       action.type !== 'device-adb-devices' &&
       action.type !== 'device-fastboot-devices' &&
-      action.type !== 'device-versions' &&
-      lastDeviceStatus.devices.length >= 2 &&
+      countSameTransport(tool) >= 2 &&
       !selectedSerial
     ) {
       return {
@@ -366,8 +451,11 @@ function registerIpcHandlers(): void {
         message: '複数端末が接続されています。対象端末を選択してから実行してください。',
       };
     }
-    const config = loadConfig();
-    return startInAppCommand(action, config, emitCommandEvent, selectedSerial);
+    const effectiveSerial =
+      tool === 'adb' || tool === 'fastboot'
+        ? resolveTargetSerialForTool(tool, lastDeviceStatus, config.alwaysAttachSerial)
+        : null;
+    return startInAppCommand(action, config, emitCommandEvent, effectiveSerial);
   });
 
   ipcMain.handle('command:send-stdin', (_event, text: string) => {
@@ -379,18 +467,28 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('command:open-external-cmd', async (_event, req: ExternalCmdRequest) => {
+    const config = loadConfig();
+    let effectiveSerial: string | null = null;
     if (req.kind === 'raw') {
       const guard = requireSelectedIfMulti(req.tool, req.args);
       if (guard) return { ok: false, code: 'INVALID_COMMAND', message: guard };
-    } else if (req.kind === 'adb-shell' && lastDeviceStatus.devices.length >= 2 && !selectedSerial) {
-      return {
-        ok: false,
-        code: 'INVALID_COMMAND',
-        message: '複数端末が接続されています。対象端末を選択してから実行してください。',
-      };
+      effectiveSerial = resolveTargetSerialForTool(req.tool, lastDeviceStatus, config.alwaysAttachSerial);
+    } else if (req.kind === 'adb-shell') {
+      if (countSameTransport('adb') >= 2 && !selectedSerial) {
+        return {
+          ok: false,
+          code: 'INVALID_COMMAND',
+          message: '複数端末が接続されています。対象端末を選択してから実行してください。',
+        };
+      }
+      effectiveSerial = resolveTargetSerialForTool('adb', lastDeviceStatus, config.alwaysAttachSerial);
+    } else if (req.kind === 'action') {
+      const t = getActionTool(req.action);
+      if (t === 'adb' || t === 'fastboot') {
+        effectiveSerial = resolveTargetSerialForTool(t, lastDeviceStatus, config.alwaysAttachSerial);
+      }
     }
-    const config = loadConfig();
-    return launchExternalCmd(req, config, selectedSerial);
+    return launchExternalCmd(req, config, effectiveSerial);
   });
 
   ipcMain.handle('command:get-runs', () => {
@@ -433,16 +531,17 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('command:save-logcat', async () => {
-    if (lastDeviceStatus.devices.length >= 2 && !selectedSerial) {
+    if (countSameTransport('adb') >= 2 && !selectedSerial) {
       return { ok: false, message: '複数端末が接続されています。対象端末を選択してください。' };
     }
     const owner = BrowserWindow.getFocusedWindow() ?? mainWindow;
     const config = loadConfig();
-    return saveLogcatToFile(config, owner, selectedSerial);
+    const effectiveSerial = resolveTargetSerialForTool('adb', lastDeviceStatus, config.alwaysAttachSerial);
+    return saveLogcatToFile(config, owner, effectiveSerial);
   });
 
   ipcMain.handle('command:extract-ai-log', async (_event, kind: AiLogExtractKind) => {
-    if (lastDeviceStatus.devices.length >= 2 && !selectedSerial) {
+    if (countSameTransport('adb') >= 2 && !selectedSerial) {
       return {
         ok: false,
         kind,
@@ -456,16 +555,74 @@ function registerIpcHandlers(): void {
       };
     }
     const config = loadConfig();
+    const effectiveSerial = resolveTargetSerialForTool('adb', lastDeviceStatus, config.alwaysAttachSerial);
     const activeSerials = lastDeviceStatus.devices.map((d) => d.serial);
-    return extractAiLog(kind, config, selectedSerial, activeSerials);
+    return extractAiLog(kind, config, effectiveSerial, activeSerials);
   });
 
   ipcMain.handle('system:check-drivers', async () => {
     return checkWindowsDrivers();
   });
 
+  ipcMain.handle('system:check-wu-drivers', async () => {
+    return checkWindowsUpdateDrivers();
+  });
+
+  ipcMain.handle('system:open-wu-optional', async () => {
+    return openWindowsUpdateOptionalUpdates();
+  });
+
+  ipcMain.handle('system:install-wu-drivers', async (_event, updateIds: string[]) => {
+    return installWindowsUpdateDrivers(Array.isArray(updateIds) ? updateIds : []);
+  });
+
   ipcMain.handle('system:open-device-manager', async () => {
     return openDeviceManager();
+  });
+
+  ipcMain.handle('adb:restart-server', async () => {
+    const config = loadConfig();
+    return restartAdbServer(config);
+  });
+
+  ipcMain.handle('tools:install', async (_event, options?: PlatformToolsInstallOptions) => {
+    return downloadAndInstallPlatformTools(options ?? {}, emitToolsInstallProgress);
+  });
+
+  ipcMain.handle(
+    'tools:install-zip',
+    async (_event, zipPath: string, options?: PlatformToolsInstallOptions) => {
+      return installPlatformToolsFromLocalZip(
+        typeof zipPath === 'string' ? zipPath : '',
+        options ?? {},
+        emitToolsInstallProgress
+      );
+    }
+  );
+
+  ipcMain.handle('tools:cancel-install', () => {
+    return cancelPlatformToolsInstall();
+  });
+
+  ipcMain.handle('dialog:pick-tools-zip', async () => {
+    const owner = BrowserWindow.getFocusedWindow() ?? mainWindow;
+    const options: Electron.OpenDialogOptions = {
+      title: 'platform-tools ZIP ファイルを選択',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Platform-Tools ZIP (*.zip)', extensions: ['zip'] },
+        { name: 'すべてのファイル (*.*)', extensions: ['*'] },
+      ],
+    };
+    const result = owner
+      ? await dialog.showOpenDialog(owner, options)
+      : await dialog.showOpenDialog(options);
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0];
+  });
+
+  ipcMain.handle('tools:open-docs', async () => {
+    return openPlatformToolsDocs();
   });
 
   ipcMain.handle('setup:init-storage', () => {
@@ -482,6 +639,28 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('app:version', () => {
     return app.getVersion();
+  });
+
+  appUpdaterController = initAppUpdater(emitUpdateState);
+
+  ipcMain.handle('updater:get-state', () => {
+    return appUpdaterController!.getState();
+  });
+
+  ipcMain.handle('updater:check', async (_event, options?: { silent?: boolean }) => {
+    return appUpdaterController!.checkForUpdates(options);
+  });
+
+  ipcMain.handle('updater:download', async () => {
+    return appUpdaterController!.downloadUpdate();
+  });
+
+  ipcMain.handle('updater:install', async (_event, options?: { queueRunning?: boolean }) => {
+    return appUpdaterController!.installUpdate(options);
+  });
+
+  ipcMain.handle('updater:openReleasePage', async () => {
+    return appUpdaterController!.openReleasePage();
   });
 
   ipcMain.handle('window:minimize', (event) => {

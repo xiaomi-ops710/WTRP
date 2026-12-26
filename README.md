@@ -7,35 +7,36 @@ Windows 10 / 11 向けの TWRP 風 **ADB / Fastboot 自動化ランチャー**�
 
 ## 主な機能
 
-- **TWRP 風 UI & 初回セットアップ**
-  - フレームレスステータスバー（ドラッグ移動・右上 `— □ ×`）、3 秒起動画面、動画準拠の外枠スキャン発光 TWRP プログレスバー、初回環境チェックウィザードを搭載。
-  - 左上ステータスをタップすると、全 8 状態（未接続 / 未許可 / Offline / ADB System / ADB Recovery / ADB Sideload / Fastboot / Fastbootd）の接続図と確認ガイドを表示。
-- **アプリ内完結コマンド実行 (`spawn`, `shell: false`)**
+- **TWRP 風 UI & 初回セットアップ（Platform-Tools 自動導入対応）**
+  - フレームレスステータスバー（ドラッグ移動・右上 `— □ ×`）、3 秒起動画面、動画準拠の外枠スキャン発光 TWRP プログレスバー、初回セットアップウィザードを搭載。
+  - `platform-tools` 未導入時は Google 公式 ZIP を自動ダウンロード・検証・英数字フォルダ（`C:\platform-tools` 等）へ展開し、ユーザー環境変数 `Path` への安全な追記（`setx` 不使用・`REG_EXPAND_SZ` 保持）および `adb start-server` まで自動実行。
+  - 左上ステータスをタップすると、全 8 状態（未接続 / 未許可 / Offline / ADB System / ADB Recovery / ADB Sideload / Fastboot / Fastbootd）の接続図と確認ガイド、ADB サーバー再起動・Windows Update ドライバ案内を表示。
+- **アプリ内完結コマンド実行 (`spawn`, `shell: false`) & 確実な強制停止**
   - 日本語・全角スペース・記号を含むパスを安全に扱い、CP932 / UTF-8 の自動フォールバック復号に対応。
   - `TEMP` / `TMP` / `TMPDIR` に日本語やスペースが含まれる場合は、子プロセスのみ英数字一時フォルダへ自動退避し、`fastboot -w`（`make_f2fs` 等）の互換性を確保。
-  - 対話型 `adb shell` 向けの外部 `cmd.exe` フォールバックも維持。
+  - 停止ボタン押下時はプロセスツリーごと終了（`taskkill /T /F`）＋ストリーム破棄＋2 秒以内の強制解放でハングを完全防止。対話型 `adb shell` 向けの外部 `cmd.exe` フォールバックも維持。
 - **Install / Wipe / Flash / Reboot / Queue**
   - **Install**: `.zip` ファイル一覧ソート、ADB Sideload 実行＆ライブ進捗表示。
-  - **Flash**: `boot` / `init_boot` / `vendor_boot` / `recovery` / `vbmeta`（`--disable-verity` / `--disable-verification`）/ `dtbo` 対応、ファイル名からの自動パーティション選択、A→B 両スロット連続書き込み（A 失敗時即停止）。
+  - **Flash**: `boot` / `init_boot` / `vendor_boot` / `recovery` / `vbmeta`（`--disable-verity` / `--disable-verification`）/ `dtbo` 対応、最新 Fastboot 構文（`<partition>_a` / `<partition>_b`・グローバルフラグ前置・1 台接続時 `-s` 省略）、ファイル名からの自動パーティション選択、A→B 両スロット連続書き込み（A 失敗時即停止）。
   - **Wipe**: `fastboot -w`、Advanced Wipe、本家 TWRP 準拠の `yes` 入力式 Format Data。
   - **Queue（Add to Queue）**: 複数操作＋再起動後のモード遷移待機を順次実行（破壊的操作ごとのスワイプ確認・エラー時即停止）。
   - **誤爆防止**: すべての重要操作で実引数 100% 一致のコマンドプレビューを表示し、右スワイプ確認（`SwipeSlider`）を必須化。
 - **複数端末セレクター & D&D**
-  - 複数端末接続時は対象端末を明示選択して `-s <serial>` を自動付与（切断時は別端末へ勝手に切り替えず警告）。
+  - 1 台接続時は余計な `-s` を付与せずクリーンなコマンドを実行。同一モードに 2 台以上同時接続された場合のみ対象端末を選択して `-s <serial>` を自動付与（切断時は別端末へ勝手に切り替えず警告）。
   - `.zip` / `.img` / `.apk` のドラッグ＆ドロップ自動振り分けに加え、Terminal / ログコンソールへのドロップ時はクォート付きパスをカーソル位置へ直接挿入。
-- **Device Info / Terminal / ドライバ診断**
-  - 接続モードに応じたコマンド自動フィルタ、ADB / Fastboot 詳細端末情報（4 タブ）、コマンドお気に入り＆履歴、Windows Android / USB ドライバ簡易診断（仮想ネットワークアダプター除外済み）。
-- **AI Assistant（Gemini API 連携）**
-  - ログエラーやクラッシュログ（`logcat -b crash` / `*:E` / `dmesg`）を引き継いで原因分析・コマンド提案を受けられます。
-  - 提案コマンドは自動実行されず、必ず検証＋右スワイプ確認を経て実行されます。
+- **Device Info / Terminal / 高速ドライバ診断 & Windows Update 案内**
+  - 接続モードに応じたコマンド自動フィルタ、ADB / Fastboot 詳細端末情報（4 タブ）、コマンドお気に入り＆履歴、`pnputil` ベースの高速 Windows Android / USB ドライバ診断（仮想ネットワークアダプター除外済み）、Windows Update「オプションの更新プログラム（Google, Inc.）」検索・ワンクリック起動・5 ステップ手順案内を搭載。
+- **AI Assistant（Gemini 現行テキストモデル厳選）**
+  - 現行テキスト生成モデル（`gemini-helium` / `gemini-4-neon` / `gemini-4-carbon` / `gemini-3.8-flash` / `gemini-3.6-flash` / `gemini-3.5-flash-lite`）のみを自動厳選し、モデル別最適パラメータで通信。
+  - 通常質問では過去ログを勝手に混入せず、エラー診断時のみ「推定原因」を表示。提案コマンドは自動実行されず、検証＋右スワイプ確認を経て実行されます。
 
 ---
 
 ## 動作環境
 
 - **OS**: Windows 10 / 11 (x64)
-- **必須ツール**: Android SDK Platform-Tools（`adb.exe` / `fastboot.exe`）を別途ご用意ください。  
-  ※本アプリに `platform-tools` は同梱されていません。初回セットアップまたは Settings の「自動検出」／「参照」からフォルダを指定してください。
+- **必須ツール**: Android SDK Platform-Tools（`adb.exe` / `fastboot.exe`）。  
+  ※初回セットアップまたは Settings の「自動ダウンロード導入」から Google 公式最新版を自動で取得・展開・`Path` 設定できます（手動のフォルダ参照・ローカル ZIP 導入にも対応）。
 - **任意**: Gemini AI 機能を使用する場合は Google AI Studio の Gemini API キー。
 
 ---
@@ -57,7 +58,7 @@ Windows 10 / 11 向けの TWRP 風 **ADB / Fastboot 自動化ランチャー**�
 PowerShell で以下を実行し、GitHub Releases に記載の SHA-256 ハッシュと一致することを確認してください。
 
 ```powershell
-Get-FileHash .\WTRP-Setup-0.1.0-x64.exe -Algorithm SHA256
+Get-FileHash .\WTRP-Setup-0.2.0-x64.exe -Algorithm SHA256
 ```
 
 ---

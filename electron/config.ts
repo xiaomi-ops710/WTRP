@@ -2,6 +2,7 @@ import { app } from 'electron';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveEffectiveGeminiModel } from '../src/shared/aiModels';
 import {
   AppConfig,
   AutoDetectToolsResult,
@@ -42,6 +43,14 @@ function sanitizeString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function sanitizePathString(value: unknown): string {
+  const trimmed = sanitizeString(value);
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function sanitizeConfig(raw: unknown): AppConfig {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_CONFIG };
@@ -62,7 +71,7 @@ function sanitizeConfig(raw: unknown): AppConfig {
     return Math.max(min, Math.min(max, Math.round(val)));
   };
 
-  const platformToolsDir = sanitizeString(obj.platformToolsDir);
+  const platformToolsDir = sanitizePathString(obj.platformToolsDir);
   let setupCompleted: boolean;
   if (typeof obj.setupCompleted === 'boolean') {
     setupCompleted = obj.setupCompleted;
@@ -76,13 +85,16 @@ function sanitizeConfig(raw: unknown): AppConfig {
     setupCompleted = DEFAULT_CONFIG.setupCompleted;
   }
 
+  const rawModel = sanitizeString(obj.geminiModel);
+  const { modelId: geminiModel } = resolveEffectiveGeminiModel(rawModel);
+
   return {
     platformToolsDir,
-    imagePath: sanitizeString(obj.imagePath),
-    romZipPath: sanitizeString(obj.romZipPath),
+    imagePath: sanitizePathString(obj.imagePath),
+    romZipPath: sanitizePathString(obj.romZipPath),
     targetPartition,
     targetSlot,
-    geminiModel: sanitizeString(obj.geminiModel),
+    geminiModel,
     aiMaskSensitiveData:
       typeof obj.aiMaskSensitiveData === 'boolean'
         ? obj.aiMaskSensitiveData
@@ -91,6 +103,14 @@ function sanitizeConfig(raw: unknown): AppConfig {
       typeof obj.aiAutoAnalyzeOnError === 'boolean'
         ? obj.aiAutoAnalyzeOnError
         : DEFAULT_CONFIG.aiAutoAnalyzeOnError,
+    alwaysAttachSerial:
+      typeof obj.alwaysAttachSerial === 'boolean'
+        ? obj.alwaysAttachSerial
+        : DEFAULT_CONFIG.alwaysAttachSerial,
+    autoCheckUpdates:
+      typeof obj.autoCheckUpdates === 'boolean'
+        ? obj.autoCheckUpdates
+        : DEFAULT_CONFIG.autoCheckUpdates,
     toastDurationMs: clampNum(obj.toastDurationMs, DEFAULT_CONFIG.toastDurationMs, 2000, 8000),
     errorToastDurationMs: clampNum(
       obj.errorToastDurationMs,
@@ -176,6 +196,8 @@ export function autoDetectPlatformTools(): AutoDetectToolsResult {
   }
   rawCandidates.push(
     'C:\\platform-tools',
+    'C:\\Users\\Public\\WTRP\\platform-tools',
+    path.join(app.getPath('userData'), 'platform-tools'),
     'C:\\adb',
     'C:\\Android\\platform-tools',
     path.join(programFilesX86, 'Android', 'android-sdk', 'platform-tools')

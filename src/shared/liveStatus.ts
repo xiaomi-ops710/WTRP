@@ -106,6 +106,11 @@ export function deriveLiveStatusFromLogLine(
 
   const lowerCmd = commandDisplay.toLowerCase();
 
+  // Waiting for device / sideload (frequently hangs if cable/driver missing)
+  if (/waiting for (?:any )?device|waiting for sideload/i.test(trimmed)) {
+    return '端末の応答を待機中…';
+  }
+
   // fastboot: Sending 'recovery' (65536 KB)
   const sendingMatch = trimmed.match(/\bSending\s+(?:sparse\s+)?'([^']+)'/i);
   if (sendingMatch) {

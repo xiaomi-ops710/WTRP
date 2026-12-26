@@ -10,6 +10,7 @@ import {
   AiErrorContext,
   AiLogExtractKind,
   AiProposedAction,
+  AiResponseType,
   AiStructuredResponse,
   CommandAction,
   CommandEvent,
@@ -19,6 +20,7 @@ import {
   ExternalCmdRequest,
   HeaderProgressState,
   LogEntry,
+  PendingAiRequest,
   ProgressUpdate,
   QueueItem,
   ScreenId,
@@ -68,11 +70,15 @@ export type AiChatEntry =
       id: string;
       role: 'system-error';
       text: string;
+      retryPrompt?: string;
+      retryAttachLogs?: boolean;
+      retryMode?: AiResponseType;
       timestamp: number;
     };
 
 interface CommandConsoleContextValue {
   isRunning: boolean;
+  isStopping: boolean;
   activeRun: CommandRunRecord | null;
   lastRun: CommandRunRecord | null;
   logs: LogEntry[];
@@ -87,6 +93,8 @@ interface CommandConsoleContextValue {
   showUnsupportedCommands: boolean;
   setShowUnsupportedCommands: (val: boolean) => void;
   aiErrorContext: AiErrorContext | null;
+  pendingAiRequest: PendingAiRequest | null;
+  consumePendingAiRequest: (id: string) => void;
   aiMessages: AiChatEntry[];
   aiSending: boolean;
   terminalDraft: string | null;
@@ -112,7 +120,12 @@ interface CommandConsoleContextValue {
   sendAiMessage: (
     userText: string,
     deviceStatus: DeviceStatus,
-    options?: { includeErrorContext?: boolean }
+    options?: {
+      includeErrorContext?: boolean;
+      attachLogs?: boolean;
+      mode?: AiResponseType;
+      errorContextOverride?: AiErrorContext | null;
+    }
   ) => Promise<boolean>;
   clearAiMessages: () => void;
   deleteHistoryItem: (id: string) => Promise<void>;
@@ -167,6 +180,7 @@ export function CommandConsoleProvider({
   const { showToast } = useToast();
 
   const [isRunning, setIsRunning] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [activeRun, setActiveRun] = useState<CommandRunRecord | null>(null);
   const [lastRun, setLastRun] = useState<CommandRunRecord | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -177,6 +191,7 @@ export function CommandConsoleProvider({
   const [panelHeight, setPanelHeightState] = useState(DEFAULT_PANEL_HEIGHT);
   const [showUnsupportedCommands, setShowUnsupportedCommands] = useState(false);
   const [aiErrorContext, setAiErrorContext] = useState<AiErrorContext | null>(null);
+  const [pendingAiRequest, setPendingAiRequest] = useState<PendingAiRequest | null>(null);
   const [aiMessages, setAiMessages] = useState<AiChatEntry[]>([]);
   const [aiSending, setAiSending] = useState(false);
   const [terminalDraft, setTerminalDraft] = useState<string | null>(null);
@@ -217,6 +232,14 @@ export function CommandConsoleProvider({
 
   const activeRunRef = useRef<CommandRunRecord | null>(null);
   activeRunRef.current = activeRun;
+
+  const lastRunRef = useRef<CommandRunRecord | null>(null);
+  lastRunRef.current = lastRun;
+
+  const aiSendingRef = useRef(aiSending);
+  aiSendingRef.current = aiSending;
+
+  const openAiForRunRef = useRef<(run: CommandRunRecord) => void>(() => {});
 
   const liveStatusTimerRef = useRef<number | null>(null);
   const completedTimerRef = useRef<number | null>(null);
@@ -316,6 +339,7 @@ export function CommandConsoleProvider({
         }
         activeRunRef.current = event.run;
         setIsRunning(true);
+        setIsStopping(false);
         setActiveRun(event.run);
         setLastRun(event.run);
         setProgress(null);
@@ -393,7 +417,24 @@ export function CommandConsoleProvider({
       }
 
       if (event.type === 'exit') {
+        const finishedRunBase = activeRunRef.current ?? lastRunRef.current;
+        const finishedSnapshot: CommandRunRecord | null =
+          finishedRunBase && finishedRunBase.id === event.runId
+            ? {
+                ...finishedRunBase,
+                endedAt: event.endedAt,
+                exitCode: event.exitCode,
+                cancelled: event.cancelled,
+                hasError: event.hasError,
+                errorSummary: event.errorSummary,
+                errorHint: event.errorHint ?? null,
+                tempOverriddenTo: event.tempOverriddenTo ?? finishedRunBase.tempOverriddenTo,
+              }
+            : null;
+
+        activeRunRef.current = null;
         setIsRunning(false);
+        setIsStopping(false);
         setActiveRun(null);
         setProgress((prev) => (prev && prev.runId === event.runId ? null : prev));
         setLastRun((prev) => {
@@ -405,6 +446,7 @@ export function CommandConsoleProvider({
             cancelled: event.cancelled,
             hasError: event.hasError,
             errorSummary: event.errorSummary,
+            errorHint: event.errorHint ?? null,
             tempOverriddenTo: event.tempOverriddenTo ?? prev.tempOverriddenTo,
           };
         });
@@ -457,10 +499,17 @@ export function CommandConsoleProvider({
             message: 'コマンドを停止しました。',
           });
         } else if (event.hasError) {
+          const hintSuffix = event.errorHint ? `\n${event.errorHint}` : '';
           showToast({
             tone: 'error',
             title: 'コマンド実行エラー',
-            message: event.errorSummary ?? `終了コード: ${event.exitCode ?? 'unknown'}`,
+            message: `${event.errorSummary ?? `終了コード: ${event.exitCode ?? 'unknown'}`}${hintSuffix}`,
+            action: finishedSnapshot
+              ? {
+                  label: 'AIに質問',
+                  onClick: () => openAiForRunRef.current(finishedSnapshot),
+                }
+              : undefined,
           });
         }
 
@@ -674,11 +723,21 @@ export function CommandConsoleProvider({
   const cancelActive = useCallback(async () => {
     const api = window.electronAPI;
     if (!api) return;
-    const res = await api.cancelCommand();
-    if (!res.ok) {
+    setIsStopping(true);
+    try {
+      const res = await api.cancelCommand();
+      if (!res.ok) {
+        setIsStopping(false);
+        showToast({
+          tone: 'warning',
+          message: res.message ?? '停止処理に失敗しました。',
+        });
+      }
+    } catch (err) {
+      setIsStopping(false);
       showToast({
-        tone: 'warning',
-        message: res.message ?? '停止処理に失敗しました。',
+        tone: 'error',
+        message: err instanceof Error ? err.message : '停止処理に失敗しました。',
       });
     }
   }, [showToast]);
@@ -773,27 +832,73 @@ export function CommandConsoleProvider({
     });
   }, [showToast]);
 
+  const enqueueAiTroubleshooting = useCallback(
+    (context: AiErrorContext, promptText: string) => {
+      const trimmedExcerpt =
+        context.excerpt.length > 20000 ? context.excerpt.slice(-20000) : context.excerpt;
+      const normalizedCtx: AiErrorContext = {
+        ...context,
+        excerpt: trimmedExcerpt,
+      };
+      const reqId = `ai-req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setAiErrorContext(normalizedCtx);
+      setPendingAiRequest({
+        id: reqId,
+        prompt: promptText,
+        command: normalizedCtx.command,
+        exitCode: normalizedCtx.exitCode,
+        stdoutTail: trimmedExcerpt,
+        stderrTail: normalizedCtx.errorSummary,
+        autoSend: true,
+        mode: 'troubleshooting',
+        attachLogs: true,
+        errorContext: normalizedCtx,
+      });
+      onNavigate('ai-assistant');
+    },
+    [onNavigate]
+  );
+
+  const consumePendingAiRequest = useCallback((id: string) => {
+    setPendingAiRequest((prev) => (prev && prev.id === id ? null : prev));
+  }, []);
+
+  const openAiForRun = useCallback(
+    (run: CommandRunRecord) => {
+      const runLogs = logsRef.current.filter((entry) => entry.runId === run.id);
+      const excerpt = runLogs
+        .slice(-80)
+        .map((entry) => entry.text)
+        .join('\n')
+        .slice(-20000);
+
+      const context: AiErrorContext = {
+        runId: run.id,
+        title: run.title,
+        command: run.displayCommand,
+        exitCode: run.exitCode,
+        errorSummary: run.errorSummary ?? `終了コード ${run.exitCode ?? '不明'}`,
+        excerpt,
+        occurredAt: run.endedAt ?? Date.now(),
+        tempOverriddenTo: run.tempOverriddenTo ?? null,
+      };
+
+      const prompt = `コマンド「${context.command}」（終了コード: ${context.exitCode ?? '不明'}）で発生したエラーの原因を分析し、安全な確認手順と対処コマンドを提案してください。`;
+      enqueueAiTroubleshooting(context, prompt);
+    },
+    [enqueueAiTroubleshooting]
+  );
+  openAiForRunRef.current = openAiForRun;
+
   const openAiWithError = useCallback(() => {
-    if (!lastRun) return;
-    const runLogs = logsRef.current.filter((entry) => entry.runId === lastRun.id);
-    const errorLines = runLogs.filter((entry) => entry.stream === 'error');
-    const excerptLines =
-      errorLines.length > 0 ? runLogs.slice(-14) : runLogs.slice(-12);
-
-    const context: AiErrorContext = {
-      runId: lastRun.id,
-      title: lastRun.title,
-      command: lastRun.displayCommand,
-      exitCode: lastRun.exitCode,
-      errorSummary: lastRun.errorSummary ?? `終了コード ${lastRun.exitCode ?? '不明'}`,
-      excerpt: excerptLines.map((entry) => entry.text).join('\n'),
-      occurredAt: lastRun.endedAt ?? Date.now(),
-      tempOverriddenTo: lastRun.tempOverriddenTo ?? null,
-    };
-
-    setAiErrorContext(context);
-    onNavigate('ai-assistant');
-  }, [lastRun, onNavigate]);
+    const target = lastRunRef.current;
+    if (!target) {
+      showToast({ tone: 'info', message: '引き継ぐエラーログがありません。' });
+      onNavigate('ai-assistant');
+      return;
+    }
+    openAiForRun(target);
+  }, [onNavigate, openAiForRun, showToast]);
 
   const extractLogToAi = useCallback(
     async (kind: AiLogExtractKind): Promise<boolean> => {
@@ -817,18 +922,20 @@ export function CommandConsoleProvider({
         errorSummary: res.truncated
           ? `${res.totalLines}行中 末尾を抜粋${res.maskedApplied ? '（マスク済）' : ''}`
           : `${res.totalLines}行を取得${res.maskedApplied ? '（マスク済）' : ''}`,
-        excerpt: res.excerpt,
+        excerpt: res.excerpt.slice(-20000),
         occurredAt: Date.now(),
       };
-      setAiErrorContext(context);
-      onNavigate('ai-assistant');
+      enqueueAiTroubleshooting(
+        context,
+        `抽出した ${res.title}（${res.command}）の内容を確認し、重大なエラーやクラッシュ原因と対処手順を教えてください。`
+      );
       showToast({
         tone: 'success',
         message: `${res.title} を AI Assistant へ引き継ぎました。`,
       });
       return true;
     },
-    [onNavigate, showToast]
+    [enqueueAiTroubleshooting, showToast]
   );
 
   const clearAiErrorContext = useCallback(() => {
@@ -839,11 +946,23 @@ export function CommandConsoleProvider({
     async (
       userText: string,
       status: DeviceStatus,
-      options?: { includeErrorContext?: boolean }
+      options?: {
+        includeErrorContext?: boolean;
+        attachLogs?: boolean;
+        mode?: AiResponseType;
+        errorContextOverride?: AiErrorContext | null;
+      }
     ): Promise<boolean> => {
       const api = window.electronAPI;
       const trimmed = userText.trim();
-      if (!api || !trimmed || aiSending) return false;
+      if (!api || !trimmed || aiSendingRef.current) return false;
+
+      const attachLogs = Boolean(options?.attachLogs ?? options?.includeErrorContext ?? false);
+      const effectiveErrorContext = attachLogs
+        ? options?.errorContextOverride !== undefined
+          ? options.errorContextOverride
+          : aiErrorContext
+        : null;
 
       const userEntry: AiChatEntry = {
         id: `ai-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -860,8 +979,9 @@ export function CommandConsoleProvider({
           historyPayload.push({
             role: 'model',
             text: JSON.stringify({
+              responseType: entry.response.responseType,
+              estimatedCause: entry.response.estimatedCause,
               explanation: entry.response.explanation,
-              rootCause: entry.response.rootCause,
               proposedActions: entry.response.proposedActions.map((a) => ({
                 title: a.title,
                 command: a.command,
@@ -878,12 +998,15 @@ export function CommandConsoleProvider({
 
       setAiMessages((prev) => [...prev, userEntry]);
       setAiSending(true);
+      aiSendingRef.current = true;
 
       try {
         const result = await api.sendAiChat({
           messages: historyPayload,
           deviceStatus: status,
-          errorContext: options?.includeErrorContext === false ? null : aiErrorContext,
+          errorContext: effectiveErrorContext,
+          attachLogs,
+          mode: options?.mode,
         });
 
         if (!result.ok || !result.response) {
@@ -894,6 +1017,9 @@ export function CommandConsoleProvider({
               id: `ai-err-${Date.now()}`,
               role: 'system-error',
               text: errMsg,
+              retryPrompt: trimmed,
+              retryAttachLogs: attachLogs,
+              retryMode: options?.mode,
               timestamp: Date.now(),
             },
           ]);
@@ -903,6 +1029,13 @@ export function CommandConsoleProvider({
             message: errMsg,
           });
           return false;
+        }
+
+        if (result.migratedFrom && result.modelUsed) {
+          showToast({
+            tone: 'info',
+            message: `旧モデル (${result.migratedFrom}) から ${result.modelUsed} へ自動移行しました。`,
+          });
         }
 
         setAiMessages((prev) => [
@@ -925,15 +1058,19 @@ export function CommandConsoleProvider({
             id: `ai-err-${Date.now()}`,
             role: 'system-error',
             text: `通信エラー: ${detail}`,
+            retryPrompt: trimmed,
+            retryAttachLogs: attachLogs,
+            retryMode: options?.mode,
             timestamp: Date.now(),
           },
         ]);
         return false;
       } finally {
+        aiSendingRef.current = false;
         setAiSending(false);
       }
     },
-    [aiErrorContext, aiSending, showToast]
+    [aiErrorContext, showToast]
   );
 
   const clearAiMessages = useCallback(() => {
@@ -998,7 +1135,14 @@ export function CommandConsoleProvider({
 
   const runQueue = useCallback(async () => {
     const items = queueItemsRef.current;
-    if (items.length === 0 || queueRunning) return;
+    if (items.length === 0) {
+      showToast({ tone: 'info', message: 'キューにステップがありません。' });
+      return;
+    }
+    if (queueRunning) {
+      showToast({ tone: 'warning', message: 'キューは既に実行中です。' });
+      return;
+    }
 
     queueCancelRef.current = false;
     setQueueRunning(true);
@@ -1007,105 +1151,116 @@ export function CommandConsoleProvider({
 
     const expectedSerial = deviceStatusRef.current.selectedSerial ?? deviceStatusRef.current.serial;
 
-    const result = await executeQueueSequentially(
-      items,
-      {
-        confirmBeforeEachDestructive: queueConfirmEachDestructive,
-        expectedSerial,
-      },
-      {
-        isCancelled: () => queueCancelRef.current,
-        getDeviceState: async () => {
-          const fresh = await window.electronAPI?.getDeviceStatus?.();
-          if (fresh) {
-            return {
-              mode: fresh.mode,
-              serial: fresh.selectedSerial ?? fresh.serial,
-            };
-          }
-          return {
-            mode: deviceStatusRef.current.mode,
-            serial: deviceStatusRef.current.selectedSerial ?? deviceStatusRef.current.serial,
-          };
+    try {
+      const result = await executeQueueSequentially(
+        items,
+        {
+          confirmBeforeEachDestructive: queueConfirmEachDestructive,
+          expectedSerial,
         },
-        confirmDestructiveStep: (step) =>
-          new Promise<boolean>((resolve) => {
-            onRequestConfirm({
-              title: `キュー確認: ${step.title}`,
-              description: '破壊的または書き込み系のステップです。実行しますか？',
-              commandPreview: step.summary,
-              danger: true,
-              onConfirm: () => resolve(true),
-              onCancel: () => resolve(false),
-            });
-          }),
-        runActionStep: async (step) => {
-          if (!step.action) return { ok: true, exitCode: 0 };
-          const runId = await executeAction(step.action);
-          if (!runId) {
-            return { ok: false, exitCode: -1, error: 'コマンドの起動に失敗しました。' };
-          }
-          const alreadyCompleted = completedRunsMapRef.current.get(runId);
-          if (alreadyCompleted) {
-            completedRunsMapRef.current.delete(runId);
+        {
+          isCancelled: () => queueCancelRef.current,
+          getDeviceState: async () => {
+            const fresh = await window.electronAPI?.getDeviceStatus?.();
+            if (fresh) {
+              return {
+                mode: fresh.mode,
+                serial: fresh.selectedSerial ?? fresh.serial,
+              };
+            }
             return {
-              ok: !alreadyCompleted.hasError,
-              exitCode: alreadyCompleted.exitCode,
-              cancelled: alreadyCompleted.cancelled,
-              error: alreadyCompleted.errorSummary ?? undefined,
+              mode: deviceStatusRef.current.mode,
+              serial: deviceStatusRef.current.selectedSerial ?? deviceStatusRef.current.serial,
             };
-          }
-          return new Promise((resolve) => {
-            runExitResolversRef.current.set(runId, (ev) => {
-              resolve({
-                ok: !ev.hasError,
-                exitCode: ev.exitCode,
-                cancelled: ev.cancelled,
-                error: ev.errorSummary ?? undefined,
+          },
+          confirmDestructiveStep: (step) =>
+            new Promise<boolean>((resolve) => {
+              onRequestConfirm({
+                title: `キュー確認: ${step.title}`,
+                description: '破壊的または書き込み系のステップです。実行しますか？',
+                commandPreview: step.summary,
+                danger: true,
+                onConfirm: () => resolve(true),
+                onCancel: () => resolve(false),
+              });
+            }),
+          runActionStep: async (step) => {
+            if (!step.action) return { ok: true, exitCode: 0 };
+            const runId = await executeAction(step.action);
+            if (!runId) {
+              return { ok: false, exitCode: -1, error: 'コマンドの起動に失敗しました。' };
+            }
+            const alreadyCompleted = completedRunsMapRef.current.get(runId);
+            if (alreadyCompleted) {
+              completedRunsMapRef.current.delete(runId);
+              return {
+                ok: !alreadyCompleted.hasError,
+                exitCode: alreadyCompleted.exitCode,
+                cancelled: alreadyCompleted.cancelled,
+                error: alreadyCompleted.errorSummary ?? undefined,
+              };
+            }
+            return new Promise((resolve) => {
+              runExitResolversRef.current.set(runId, (ev) => {
+                resolve({
+                  ok: !ev.hasError,
+                  exitCode: ev.exitCode,
+                  cancelled: ev.cancelled,
+                  error: ev.errorSummary ?? undefined,
+                });
               });
             });
-          });
-        },
-        onWaitStart: (step) => {
-          if (step.waitForMode) {
-            setTransientLiveStatus({
-              text: `${getQueueModeLabel(step.waitForMode)}を待機中`,
-              tone: 'running',
-            });
-          }
-        },
-        onStepStatus: (stepId, status, error) => {
-          setQueueItems((prev) =>
-            prev.map((it) =>
-              it.id === stepId ? { ...it, status, error: error ?? null } : it
-            )
-          );
-        },
-      }
-    );
+          },
+          onWaitStart: (step) => {
+            if (step.waitForMode) {
+              setTransientLiveStatus({
+                text: `${getQueueModeLabel(step.waitForMode)}を待機中`,
+                tone: 'running',
+              });
+            }
+          },
+          onStepStatus: (stepId, status, error) => {
+            setQueueItems((prev) =>
+              prev.map((it) =>
+                it.id === stepId ? { ...it, status, error: error ?? null } : it
+              )
+            );
+          },
+        }
+      );
 
-    setQueueRunning(false);
-    if (result.ok) {
-      showToast({
-        tone: 'success',
-        title: 'キュー完了',
-        message: `${result.completedCount} 件のステップが正常に終了しました。`,
-      });
-    } else if (result.errorMessage) {
-      setQueueErrorMessage(result.errorMessage);
-      showToast({
-        tone: result.aborted ? 'info' : 'error',
-        title: result.aborted ? 'キュー中断' : 'キュー失敗',
-        message: result.errorMessage,
-      });
+      if (result.ok) {
+        showToast({
+          tone: 'success',
+          title: 'キュー完了',
+          message: `${result.completedCount} 件のステップが正常に終了しました。`,
+        });
+      } else if (result.errorMessage) {
+        setQueueErrorMessage(result.errorMessage);
+        showToast({
+          tone: result.aborted ? 'info' : 'error',
+          title: result.aborted ? 'キュー中断' : 'キュー失敗',
+          message: result.errorMessage,
+        });
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      setQueueErrorMessage(detail);
+      showToast({ tone: 'error', title: 'キュー実行エラー', message: detail });
+    } finally {
+      setQueueRunning(false);
     }
   }, [executeAction, onRequestConfirm, queueConfirmEachDestructive, queueRunning, setTransientLiveStatus, showToast]);
 
   const openAiWithQueueFailure = useCallback(() => {
     const failed = queueItemsRef.current.find((i) => i.status === 'failed');
     const summary = queueErrorMessage ?? failed?.error ?? 'キュー実行エラー';
-    const recent = logsRef.current.slice(-14).map((l) => l.text).join('\n');
-    setAiErrorContext({
+    const recent = logsRef.current
+      .slice(-60)
+      .map((l) => l.text)
+      .join('\n')
+      .slice(-20000);
+    const context: AiErrorContext = {
       runId: `queue-err-${Date.now()}`,
       title: failed ? `キュー失敗: ${failed.title}` : 'キュー実行エラー',
       command: failed?.summary ?? 'queue',
@@ -1113,13 +1268,17 @@ export function CommandConsoleProvider({
       errorSummary: summary,
       excerpt: recent || summary,
       occurredAt: Date.now(),
-    });
-    onNavigate('ai-assistant');
-  }, [onNavigate, queueErrorMessage]);
+    };
+    enqueueAiTroubleshooting(
+      context,
+      `キュー実行中のエラー「${context.title}」（${context.command}）の原因を分析し、安全な対処方法を提案してください。`
+    );
+  }, [enqueueAiTroubleshooting, queueErrorMessage]);
 
   const value = useMemo<CommandConsoleContextValue>(
     () => ({
       isRunning,
+      isStopping,
       activeRun,
       lastRun,
       logs,
@@ -1134,6 +1293,8 @@ export function CommandConsoleProvider({
       showUnsupportedCommands,
       setShowUnsupportedCommands,
       aiErrorContext,
+      pendingAiRequest,
+      consumePendingAiRequest,
       aiMessages,
       aiSending,
       terminalDraft,
@@ -1176,6 +1337,7 @@ export function CommandConsoleProvider({
     }),
     [
       isRunning,
+      isStopping,
       activeRun,
       lastRun,
       logs,
@@ -1188,6 +1350,8 @@ export function CommandConsoleProvider({
       setPanelHeight,
       showUnsupportedCommands,
       aiErrorContext,
+      pendingAiRequest,
+      consumePendingAiRequest,
       aiMessages,
       aiSending,
       terminalDraft,

@@ -1,14 +1,16 @@
 import { BrowserWindow, dialog } from 'electron';
-import { ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
+import { ChildProcess, ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { formatArgsForDisplay } from '../src/shared/commandParser';
+import { deriveFriendlyCommandErrorHint } from '../src/shared/errorHints';
 import { buildFlashArgSets } from '../src/shared/flashPlan';
 import { needsSafeTempPath } from '../src/shared/pathUtils';
 import { applySerialToArgs } from '../src/shared/serialArgs';
 import {
+  AdbServerRestartResult,
   AiLogExtractKind,
   AiLogExtractResult,
   AppConfig,
@@ -57,7 +59,11 @@ interface ActiveRunState {
   record: CommandRunRecord;
   historyId: string | null;
   child: ChildProcessWithoutNullStreams | null;
+  abortController: AbortController;
   cancelled: boolean;
+  stopping: boolean;
+  forceAbortStep: (() => void) | null;
+  hardStopTimer: NodeJS.Timeout | null;
   lastErrorLine: string | null;
   lineCounter: number;
   emitEvent: (event: CommandEvent) => void;
@@ -65,6 +71,47 @@ interface ActiveRunState {
 
 const recentRuns: CommandRunRecord[] = [];
 let activeRun: ActiveRunState | null = null;
+
+export function killProcessTreeSafe(child: { pid?: number; kill: (signal?: NodeJS.Signals | number) => boolean } | null): void {
+  if (!child) return;
+  try {
+    child.kill();
+  } catch {
+    // Ignore already exited
+  }
+  const pid = child.pid;
+  if (process.platform === 'win32' && pid) {
+    try {
+      const killer = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        shell: false,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.once('error', () => {});
+    } catch {
+      // Ignore taskkill spawn error
+    }
+  }
+}
+
+function destroyChildStreams(child: ChildProcess | null): void {
+  if (!child) return;
+  try {
+    child.stdin?.destroy();
+  } catch {
+    // Ignore
+  }
+  try {
+    child.stdout?.destroy();
+  } catch {
+    // Ignore
+  }
+  try {
+    child.stderr?.destroy();
+  } catch {
+    // Ignore
+  }
+}
 
 export function isCommandRunning(): boolean {
   return activeRun !== null;
@@ -899,6 +946,10 @@ async function runSingleStep(
   step: CommandStep,
   safeTempDir: string | null
 ): Promise<number | null> {
+  if (state.cancelled || state.abortController.signal.aborted) {
+    return null;
+  }
+
   if (step.label) {
     appendRunLog(state, 'system', `--- ${step.label} ---`);
   }
@@ -908,17 +959,50 @@ async function runSingleStep(
 
   return new Promise<number | null>((resolve) => {
     let settled = false;
-    const finish = (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      state.child = null;
-      resolve(code);
-    };
+    let exitDrainTimer: NodeJS.Timeout | null = null;
 
     const stdoutProc = createStreamProcessor(state, 'stdout');
     const stderrProc = createStreamProcessor(state, 'stderr');
 
-    let child: ChildProcessWithoutNullStreams;
+    let child: ChildProcessWithoutNullStreams | null = null;
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      if (exitDrainTimer) {
+        clearTimeout(exitDrainTimer);
+        exitDrainTimer = null;
+      }
+      state.abortController.signal.removeEventListener('abort', onAbortSignal);
+      if (state.forceAbortStep === forceAbort) {
+        state.forceAbortStep = null;
+      }
+      if (state.child === child) {
+        state.child = null;
+      }
+      try {
+        stdoutProc.flush();
+        stderrProc.flush();
+      } catch {
+        // Ignore flush errors on destroyed streams
+      }
+      resolve(code);
+    };
+
+    const forceAbort = () => {
+      destroyChildStreams(child);
+      killProcessTreeSafe(child);
+      finish(null);
+    };
+
+    const onAbortSignal = () => {
+      killProcessTreeSafe(child);
+      destroyChildStreams(child);
+    };
+
+    state.forceAbortStep = forceAbort;
+    state.abortController.signal.addEventListener('abort', onAbortSignal, { once: true });
+
     try {
       child = spawn(step.executable, step.args, {
         shell: false,
@@ -935,6 +1019,12 @@ async function runSingleStep(
 
     state.child = child;
 
+    // If cancelled synchronously during spawn setup
+    if (state.cancelled || state.abortController.signal.aborted) {
+      forceAbort();
+      return;
+    }
+
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutProc.push(chunk);
     });
@@ -944,15 +1034,22 @@ async function runSingleStep(
     });
 
     child.once('error', (err) => {
-      stdoutProc.flush();
-      stderrProc.flush();
       appendRunLog(state, 'error', `プロセスエラー: ${err.message}`);
       finish(-1);
     });
 
+    // Critical Windows fix: if a background child (e.g. adb server daemon) inherits stdio
+    // handles, Node's 'close' event may never fire even after the foreground process exits.
+    // On 'exit', give stdio 250ms to flush remaining bytes, then destroy pipes and resolve!
+    child.once('exit', (code) => {
+      if (settled) return;
+      exitDrainTimer = setTimeout(() => {
+        destroyChildStreams(child);
+        finish(code);
+      }, 250);
+    });
+
     child.once('close', (code) => {
-      stdoutProc.flush();
-      stderrProc.flush();
       finish(code);
     });
   });
@@ -1020,8 +1117,14 @@ async function executeRunLifecycle(state: ActiveRunState, plan: BuiltCommandPlan
   );
 
   const endedAt = Date.now();
+  if (state.hardStopTimer) {
+    clearTimeout(state.hardStopTimer);
+    state.hardStopTimer = null;
+  }
+
   const hasError = !state.cancelled && (finalExitCode !== 0 || state.lastErrorLine !== null);
   let errorSummary: string | null = null;
+  let errorHint: string | null = null;
 
   if (hasError) {
     if (state.lastErrorLine) {
@@ -1031,6 +1134,11 @@ async function executeRunLifecycle(state: ActiveRunState, plan: BuiltCommandPlan
     } else {
       errorSummary = 'コマンド実行中にエラーが検出されました';
     }
+    const combinedOutput = state.record.logs
+      .filter((l) => l.stream !== 'system')
+      .map((l) => l.text)
+      .join('\n');
+    errorHint = deriveFriendlyCommandErrorHint(combinedOutput, state.record.displayCommand);
   }
 
   if (state.cancelled) {
@@ -1052,6 +1160,9 @@ async function executeRunLifecycle(state: ActiveRunState, plan: BuiltCommandPlan
         `[エラー] ${errorSummary ?? `終了コード: ${finalExitCode ?? 'unknown'}`}`
       );
     }
+    if (errorHint) {
+      appendRunLog(state, 'system', `[ヒント] ${errorHint}`);
+    }
   } else {
     appendRunLog(state, 'system', '[完了] コマンドが正常に終了しました (終了コード: 0)');
   }
@@ -1061,13 +1172,16 @@ async function executeRunLifecycle(state: ActiveRunState, plan: BuiltCommandPlan
   state.record.cancelled = state.cancelled;
   state.record.hasError = hasError;
   state.record.errorSummary = errorSummary;
+  state.record.errorHint = errorHint;
 
   if (state.historyId) {
     updateHistoryExitCode(state.historyId, finalExitCode);
   }
 
   recordCompletedRun(state.record);
-  activeRun = null;
+  if (activeRun === state) {
+    activeRun = null;
+  }
 
   state.emitEvent({
     type: 'exit',
@@ -1077,6 +1191,7 @@ async function executeRunLifecycle(state: ActiveRunState, plan: BuiltCommandPlan
     cancelled: state.cancelled,
     hasError,
     errorSummary,
+    errorHint,
     tempOverriddenTo: safeTemp.tempDir,
   });
 }
@@ -1136,7 +1251,11 @@ export async function startInAppCommand(
     record,
     historyId,
     child: null,
+    abortController: new AbortController(),
     cancelled: false,
+    stopping: false,
+    forceAbortStep: null,
+    hardStopTimer: null,
     lastErrorLine: null,
     lineCounter: 0,
     emitEvent,
@@ -1149,7 +1268,22 @@ export async function startInAppCommand(
   });
 
   // Start async execution loop without blocking IPC return
-  void executeRunLifecycle(state, plan);
+  void executeRunLifecycle(state, plan).catch((err) => {
+    const detail = err instanceof Error ? err.message : String(err);
+    appendRunLog(state, 'error', `内部実行エラー: ${detail}`);
+    if (activeRun === state) {
+      activeRun = null;
+    }
+    state.emitEvent({
+      type: 'exit',
+      runId: state.record.id,
+      endedAt: Date.now(),
+      exitCode: -1,
+      cancelled: state.cancelled,
+      hasError: true,
+      errorSummary: detail,
+    });
+  });
 
   return {
     ok: true,
@@ -1181,7 +1315,9 @@ export function sendStdinToActiveCommand(text: string): { ok: boolean; message?:
   }
 }
 
-export async function cancelActiveCommand(): Promise<{ ok: boolean; message?: string }> {
+export async function cancelActiveCommand(
+  expectedRunId?: string
+): Promise<{ ok: boolean; message?: string }> {
   if (!activeRun) {
     return {
       ok: false,
@@ -1190,24 +1326,63 @@ export async function cancelActiveCommand(): Promise<{ ok: boolean; message?: st
   }
 
   const state = activeRun;
+  if (expectedRunId && state.record.id !== expectedRunId) {
+    return { ok: false, message: '指定されたコマンドは既に終了しています。' };
+  }
+
   state.cancelled = true;
+  if (state.stopping) {
+    return { ok: true, message: '停止処理を実行中です...' };
+  }
+  state.stopping = true;
+
+  // Hard fallback timer (< 2s) guarantees UI/isRunning always unlocks even if OS pipes linger
+  if (!state.hardStopTimer) {
+    state.hardStopTimer = setTimeout(() => {
+      state.hardStopTimer = null;
+      if (activeRun === state) {
+        destroyChildStreams(state.child);
+        killProcessTreeSafe(state.child);
+        state.forceAbortStep?.();
+      }
+    }, 1500);
+  }
+
+  try {
+    state.abortController.abort();
+  } catch {
+    // Ignore abort errors
+  }
 
   const child = state.child;
   if (!child || child.exitCode !== null) {
+    destroyChildStreams(child);
+    state.forceAbortStep?.();
     return { ok: true, message: '停止を要求しました。' };
   }
 
   const pid = child.pid;
+  destroyChildStreams(child);
+  try {
+    child.kill();
+  } catch {
+    // Ignore
+  }
+
   if (process.platform === 'win32' && pid) {
     await new Promise<void>((resolve) => {
-      execFile('taskkill.exe', ['/pid', String(pid), '/t', '/f'], { windowsHide: true }, (err) => {
-        if (err) {
-          try {
-            child.kill();
-          } catch {
-            // Ignore already exited
-          }
-        }
+      const killer = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        shell: false,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      const guard = setTimeout(() => resolve(), 1200);
+      killer.once('error', () => {
+        clearTimeout(guard);
+        resolve();
+      });
+      killer.once('close', () => {
+        clearTimeout(guard);
         resolve();
       });
     });
@@ -1221,6 +1396,97 @@ export async function cancelActiveCommand(): Promise<{ ok: boolean; message?: st
     const detail = err instanceof Error ? err.message : String(err);
     return { ok: false, message: `停止に失敗しました: ${detail}` };
   }
+}
+
+async function runQuickToolStep(
+  exePath: string,
+  args: string[],
+  timeoutMs: number
+): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let settled = false;
+    let exitTimer: NodeJS.Timeout | null = null;
+    let child: ChildProcess | null = null;
+
+    const finish = (code: number | null, timedOut = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      if (exitTimer) clearTimeout(exitTimer);
+      resolve({
+        ok: !timedOut && code === 0,
+        code,
+        stdout: decodeLineBuffer(Buffer.concat(outChunks)),
+        stderr: decodeLineBuffer(Buffer.concat(errChunks)),
+        timedOut,
+      });
+    };
+
+    const timeoutHandle = setTimeout(() => {
+      destroyChildStreams(child);
+      killProcessTreeSafe(child);
+      finish(-1, true);
+    }, timeoutMs);
+
+    try {
+      child = spawn(exePath, args, {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch {
+      finish(-1, false);
+      return;
+    }
+
+    child.stdout?.on('data', (c: Buffer) => outChunks.push(Buffer.from(c)));
+    child.stderr?.on('data', (c: Buffer) => errChunks.push(Buffer.from(c)));
+    child.once('error', () => finish(-1, false));
+    // Important for `adb start-server`: the spawned daemon inherits stdio on Windows so 'close' may never fire
+    child.once('exit', (code) => {
+      if (settled) return;
+      exitTimer = setTimeout(() => {
+        destroyChildStreams(child);
+        finish(code, false);
+      }, 250);
+    });
+    child.once('close', (code) => finish(code, false));
+  });
+}
+
+export async function restartAdbServer(config: AppConfig): Promise<AdbServerRestartResult> {
+  if (isCommandRunning()) {
+    return {
+      ok: false,
+      message: '別のコマンドが実行中のため ADB サーバーを再起動できません。停止してから再試行してください。',
+    };
+  }
+  const validation = validateConfigPaths(config);
+  const { adbPath } = getToolPaths(config.platformToolsDir);
+  if (!config.platformToolsDir || !validation.adbExists) {
+    return {
+      ok: false,
+      message: 'adb.exe が見つかりません。Settings から platform-tools を設定してください。',
+    };
+  }
+
+  await runQuickToolStep(adbPath, ['kill-server'], 6000);
+  const started = await runQuickToolStep(adbPath, ['start-server'], 8000);
+  if (!started.ok) {
+    const detail = (started.stderr || started.stdout).trim();
+    return {
+      ok: false,
+      message: started.timedOut
+        ? 'adb start-server がタイムアウトしました。'
+        : `ADB サーバーの起動に失敗しました${detail ? `: ${detail.slice(0, 140)}` : ''}`,
+    };
+  }
+  return {
+    ok: true,
+    message: 'ADB サーバーを再起動しました（kill-server → start-server）。',
+  };
 }
 
 // ============================================================
@@ -1617,10 +1883,12 @@ export async function extractAiLog(
 
       const timer = setTimeout(() => {
         try {
-          child.kill();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
         } catch {
           // Ignore
         }
+        killProcessTreeSafe(child);
         done({
           stdout: decodeLineBuffer(Buffer.concat(stdoutChunks)),
           stderr: decodeLineBuffer(Buffer.concat(stderrChunks)),
@@ -1675,8 +1943,8 @@ export async function extractAiLog(
     .split(/\r?\n/)
     .filter((l, idx, arr) => !(idx === arr.length - 1 && l === ''));
 
-  const MAX_LINES = 120;
-  const MAX_CHARS = 6000;
+  const MAX_LINES = 260;
+  const MAX_CHARS = 20000;
   let truncated = false;
   let sliced = allLines;
   if (sliced.length > MAX_LINES) {

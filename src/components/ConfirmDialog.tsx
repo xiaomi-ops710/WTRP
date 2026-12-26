@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { SwipeSlider } from './SwipeSlider';
 
@@ -21,43 +21,57 @@ interface ConfirmDialogProps {
 export function ConfirmDialog({ request, onClose }: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const pressedOutsideRef = useRef(false);
+  const requestRef = useRef<ConfirmDialogRequest | null>(request);
+  const pressedBackdropRef = useRef(false);
+  const handledOutcomeRef = useRef(false);
+  const [sliderMountNonce, setSliderMountNonce] = useState(0);
   const titleId = useId();
+
+  requestRef.current = request;
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
 
     if (request) {
+      handledOutcomeRef.current = false;
       if (!dialog.open) {
         dialog.returnValue = '';
         dialog.showModal();
-        // Safe action (Cancel) gets initial focus so Enter never confirms
-        cancelBtnRef.current?.focus();
+        // Trigger a fresh SwipeSlider dimension pass now that <dialog> is visible in top layer
+        window.requestAnimationFrame(() => {
+          setSliderMountNonce((n) => n + 1);
+          cancelBtnRef.current?.focus();
+        });
       }
     } else if (dialog.open) {
       dialog.close('');
     }
   }, [request]);
 
-  // Light-dismiss fallback for engines without native <dialog closedby="any">
+  // Backdrop click-to-cancel ONLY when pointer starts AND ends strictly outside the dialog box.
+  // Never uses native closedby="any", because dragging SwipeSlider past the right edge of
+  // a 440px dialog would otherwise trigger light-dismiss cancel!
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+    if (!dialog) return;
 
     const isOutside = (e: PointerEvent) => {
       const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
+
     const onDown = (e: PointerEvent) => {
-      pressedOutsideRef.current = isOutside(e);
+      pressedBackdropRef.current = e.target === dialog && isOutside(e);
     };
+
     const onUp = (e: PointerEvent) => {
-      if (pressedOutsideRef.current && isOutside(e) && dialog.open) {
+      if (pressedBackdropRef.current && e.target === dialog && isOutside(e) && dialog.open) {
         dialog.close('cancel');
       }
-      pressedOutsideRef.current = false;
+      pressedBackdropRef.current = false;
     };
+
     dialog.addEventListener('pointerdown', onDown);
     dialog.addEventListener('pointerup', onUp);
     return () => {
@@ -72,14 +86,34 @@ export function ConfirmDialog({ request, onClose }: ConfirmDialogProps) {
     const result = dialog.returnValue;
     dialog.returnValue = '';
 
-    const pendingConfirm = result === 'confirm' ? request?.onConfirm : null;
-    const pendingCancel = result !== 'confirm' ? request?.onCancel : null;
+    if (handledOutcomeRef.current) return;
+    handledOutcomeRef.current = true;
+
+    const currentReq = requestRef.current;
+    const pendingConfirm = result === 'confirm' ? currentReq?.onConfirm : null;
+    const pendingCancel = result !== 'confirm' ? currentReq?.onCancel : null;
     onClose();
 
     if (pendingConfirm) {
-      void pendingConfirm();
+      void Promise.resolve(pendingConfirm()).catch(() => {});
     } else if (pendingCancel) {
       pendingCancel();
+    }
+  };
+
+  const handleConfirmSwipe = () => {
+    const dialog = dialogRef.current;
+    if (dialog && dialog.open) {
+      dialog.close('confirm');
+      return;
+    }
+    if (!handledOutcomeRef.current) {
+      handledOutcomeRef.current = true;
+      const pendingConfirm = requestRef.current?.onConfirm;
+      onClose();
+      if (pendingConfirm) {
+        void Promise.resolve(pendingConfirm()).catch(() => {});
+      }
     }
   };
 
@@ -93,9 +127,8 @@ export function ConfirmDialog({ request, onClose }: ConfirmDialogProps) {
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      className="twrp-dialog"
+      className="twrp-dialog twrp-no-drag"
       onClose={handleClose}
-      {...({ closedby: 'any' } as Record<string, string>)}
     >
       {request && (
         <>
@@ -155,12 +188,12 @@ export function ConfirmDialog({ request, onClose }: ConfirmDialogProps) {
             )}
 
             <SwipeSlider
-              key={`${request.title}-${request.commandPreview ?? ''}`}
-              label={isDanger ? 'Swipe to Run' : 'Swipe to Confirm'}
+              key={`${request.title}-${request.commandPreview ?? ''}-${sliderMountNonce}`}
+              label={request.confirmLabel ?? (isDanger ? 'Swipe to Run' : 'Swipe to Confirm')}
               ariaLabel={isDanger ? '右へスワイプして実行' : '右へスワイプして確認'}
               tone={isDanger ? 'danger' : 'accent'}
               dragOnly
-              onConfirm={() => dialogRef.current?.close('confirm')}
+              onConfirm={handleConfirmSwipe}
             />
 
             <div className="flex items-center justify-end">

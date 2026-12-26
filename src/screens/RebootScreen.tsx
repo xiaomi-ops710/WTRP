@@ -1,5 +1,6 @@
 import { getModeCapabilities } from '../shared/deviceFilter';
 import { createWaitQueueItem, getQueueModeLabel, getSuggestedWaitModeForReboot } from '../shared/queueEngine';
+import { resolveTargetSerialForTool } from '../shared/serialArgs';
 import {
   AppConfig,
   CommandAction,
@@ -43,7 +44,9 @@ export function RebootScreen({
   const { addMultipleToQueue } = useCommandConsole();
   const caps = getModeCapabilities(deviceStatus.mode);
   const transport = caps.rebootTransport;
-  const targetSerial = deviceStatus.selectedSerial ?? deviceStatus.serial;
+  const targetSerial = transport
+    ? resolveTargetSerialForTool(transport, deviceStatus, config.alwaysAttachSerial)
+    : null;
 
   const handleQueueReboot = (target: RebootTarget) => {
     if (!transport) return;

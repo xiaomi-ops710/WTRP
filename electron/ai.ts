@@ -1,10 +1,21 @@
 import os from 'node:os';
+import {
+  hasRealShellOperatorOutsideQuotes,
+  inspectCommandPlaceholders,
+} from '../src/shared/aiCommandValidator';
+import {
+  buildGeminiGenerationConfig,
+  curateGeminiModels,
+  normalizeGeminiModelId,
+  resolveEffectiveGeminiModel,
+} from '../src/shared/aiModels';
 import { detectDangerousCommand, parseCommandInput } from '../src/shared/commandParser';
 import { hasNonAsciiPath, hasSpaceInPath } from '../src/shared/pathUtils';
 import {
   AiChatRequest,
   AiChatResult,
   AiProposedAction,
+  AiResponseType,
   AiRiskLevel,
   AiStructuredResponse,
   AppConfig,
@@ -20,13 +31,21 @@ const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
+    responseType: {
+      type: 'STRING',
+      enum: ['command_help', 'troubleshooting', 'qa'],
+      description:
+        '質問の種別: コマンドや手順の質問は command_help、エラー・異常・不具合の診断は troubleshooting、一般仕様や概念の質問は qa',
+    },
+    estimatedCause: {
+      type: 'STRING',
+      nullable: true,
+      description:
+        'responseType が troubleshooting でエラー原因の説明が必要な場合のみ短い要約を設定。command_help / qa では必ず null にする。',
+    },
     explanation: {
       type: 'STRING',
-      description: '要点だけの簡潔な日本語の回答・原因分析（原則2〜4文以内）',
-    },
-    rootCause: {
-      type: 'STRING',
-      description: '推定原因の短い要約（該当なければ空文字）',
+      description: 'ユーザーの質問に対する直接的で簡潔な日本語の回答（原則2〜4文以内）',
     },
     proposedActions: {
       type: 'ARRAY',
@@ -36,7 +55,7 @@ const RESPONSE_SCHEMA = {
         properties: {
           title: { type: 'STRING', description: '操作名' },
           command: { type: 'STRING', description: 'adb または fastboot で始まる単発コマンド' },
-          reason: { type: 'STRING', description: '提案理由' },
+          reason: { type: 'STRING', description: '提案理由（簡潔に1〜2文）' },
           riskLevel: { type: 'STRING', enum: ['low', 'medium', 'high'] },
           warning: { type: 'STRING', description: '注意点（なければ空文字）' },
         },
@@ -45,36 +64,12 @@ const RESPONSE_SCHEMA = {
     },
     followUpNotes: {
       type: 'ARRAY',
-      description: 'アプリ外の対処や追加確認事項',
+      description: '機種差の注意点やアプリ外の対処（必要時のみ簡潔に）',
       items: { type: 'STRING' },
     },
   },
-  required: ['explanation', 'rootCause', 'proposedActions', 'followUpNotes'],
+  required: ['responseType', 'estimatedCause', 'explanation', 'proposedActions', 'followUpNotes'],
 };
-
-const SHELL_CHAIN_OPERATORS = ['&&', '||', '|', '>', '<', ';'];
-
-function hasShellOperatorOutsideQuotes(command: string): boolean {
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    for (const op of SHELL_CHAIN_OPERATORS) {
-      if (command.startsWith(op, i)) {
-        return true;
-      }
-    }
-    if (ch === '`') return true;
-  }
-  return false;
-}
 
 export function maskSensitiveText(
   text: string,
@@ -134,7 +129,7 @@ export function formatGeminiHttpError(status: number, bodyText?: string): string
     case 403:
       return `API キーにアクセス権限がありません (HTTP 403)。キーの制限や請求設定を確認してください。${suffix}`;
     case 404:
-      return `指定されたモデルが見つかりません (HTTP 404)。Settings で「モデル一覧を取得」し、対応モデルを選択してください。${suffix}`;
+      return `指定されたモデルが見つかりません (HTTP 404)。Settings で「一覧取得」し、対応モデルを選択してください。${suffix}`;
     case 429:
       return `レート制限・利用枠上限に達しました (HTTP 429)。少し時間をおいて再試行してください。${suffix}`;
     default:
@@ -172,9 +167,14 @@ function formatFetchException(err: unknown): string {
   return `Gemini API への接続に失敗しました: ${safeDetail}`;
 }
 
+/**
+ * Fetch ALL pages (`pageSize=1000` + `nextPageToken`) from Gemini ListModels API,
+ * keep only `generateContent` models, and strictly curate current text Gemini models.
+ */
 export async function listGeminiModels(
   apiKey: string,
-  fetchFn: typeof fetch = globalThis.fetch
+  fetchFn: typeof fetch = globalThis.fetch,
+  savedModel?: string
 ): Promise<GeminiModelsResult> {
   if (!apiKey) {
     return {
@@ -185,68 +185,78 @@ export async function listGeminiModels(
   }
 
   try {
-    const response = await fetchWithTimeout(
-      fetchFn,
-      `${GEMINI_API_BASE}/models?pageSize=100`,
-      {
-        method: 'GET',
-        headers: {
-          'x-goog-api-key': apiKey,
+    const rawGenerateModels: GeminiModelInfo[] = [];
+    let pageToken: string | undefined;
+    const MAX_PAGES = 10;
+
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const qs = pageToken
+        ? `pageSize=1000&pageToken=${encodeURIComponent(pageToken)}`
+        : 'pageSize=1000';
+      const response = await fetchWithTimeout(
+        fetchFn,
+        `${GEMINI_API_BASE}/models?${qs}`,
+        {
+          method: 'GET',
+          headers: {
+            'x-goog-api-key': apiKey,
+          },
         },
-      },
-      15000
-    );
+        15000
+      );
 
-    const bodyText = await response.text();
-    if (!response.ok) {
-      return {
-        ok: false,
-        models: [],
-        message: formatGeminiHttpError(response.status, bodyText),
+      const bodyText = await response.text();
+      if (!response.ok) {
+        return {
+          ok: false,
+          models: [],
+          message: formatGeminiHttpError(response.status, bodyText),
+        };
+      }
+
+      const parsed = JSON.parse(bodyText) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          description?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+        nextPageToken?: string;
       };
+
+      for (const item of parsed.models ?? []) {
+        const methods = item.supportedGenerationMethods ?? [];
+        if (!methods.includes('generateContent')) continue;
+        if (typeof item.name !== 'string' || !item.name) continue;
+        const id = normalizeGeminiModelId(item.name);
+        rawGenerateModels.push({
+          id,
+          displayName: item.displayName || id,
+          description: item.description || '',
+        });
+      }
+
+      if (!parsed.nextPageToken) break;
+      pageToken = parsed.nextPageToken;
     }
 
-    const parsed = JSON.parse(bodyText) as {
-      models?: Array<{
-        name?: string;
-        displayName?: string;
-        description?: string;
-        supportedGenerationMethods?: string[];
-      }>;
-    };
-
-    const models: GeminiModelInfo[] = [];
-    for (const item of parsed.models ?? []) {
-      const methods = item.supportedGenerationMethods ?? [];
-      if (!methods.includes('generateContent')) continue;
-      if (typeof item.name !== 'string' || !item.name) continue;
-      const id = item.name.replace(/^models\//, '');
-      models.push({
-        id,
-        displayName: item.displayName || id,
-        description: item.description || '',
-      });
-    }
-
-    models.sort((a, b) => {
-      const aGemini = a.id.startsWith('gemini-') ? 0 : 1;
-      const bGemini = b.id.startsWith('gemini-') ? 0 : 1;
-      if (aGemini !== bGemini) return aGemini - bGemini;
-      return a.id.localeCompare(b.id);
-    });
-
+    const models = curateGeminiModels(rawGenerateModels);
     if (models.length === 0) {
       return {
         ok: false,
         models: [],
-        message: 'generateContent に対応したモデルが見つかりませんでした。',
+        message: '利用可能な現行テキスト生成 Gemini モデルが見つかりませんでした。',
       };
     }
+
+    const resolved = savedModel !== undefined ? resolveEffectiveGeminiModel(savedModel, models) : null;
 
     return {
       ok: true,
       models,
-      message: `${models.length} 件の対応モデルを取得しました。`,
+      migratedFrom: resolved?.migratedFrom ?? null,
+      effectiveModel: resolved?.modelId,
+      message: `${models.length} 件の現行テキストモデルを取得しました。`,
     };
   } catch (err: unknown) {
     return {
@@ -265,16 +275,17 @@ export async function testGeminiConnection(
   if (!apiKey) {
     return { ok: false, message: 'Gemini API キーが未設定です。先にキーを保存してください。' };
   }
-  const cleanModel = modelId.trim().replace(/^models\//, '');
+  const cleanModel = normalizeGeminiModelId(modelId);
   if (!cleanModel) {
     return {
       ok: false,
-      message: 'モデル ID が未設定です。「モデル一覧を取得」して選択するか、モデル ID を入力してください。',
+      message: 'モデル ID が未設定です。「一覧取得」して選択するか、モデル ID を入力してください。',
     };
   }
 
   const start = Date.now();
   try {
+    const generationConfig = buildGeminiGenerationConfig(cleanModel, { isPing: true });
     const response = await fetchWithTimeout(
       fetchFn,
       `${GEMINI_API_BASE}/models/${encodeURIComponent(cleanModel)}:generateContent`,
@@ -285,11 +296,11 @@ export async function testGeminiConnection(
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: 'ping' }] }],
-          generationConfig: { maxOutputTokens: 8, temperature: 0 },
+          contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
+          generationConfig,
         }),
       },
-      20000
+      25000
     );
 
     const bodyText = await response.text();
@@ -315,6 +326,13 @@ function normalizeRiskLevel(value: unknown): AiRiskLevel {
   return 'medium';
 }
 
+function normalizeResponseType(value: unknown): AiResponseType {
+  if (value === 'command_help' || value === 'troubleshooting' || value === 'qa') {
+    return value;
+  }
+  return 'qa';
+}
+
 export function validateProposedAction(raw: unknown): AiProposedAction | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -327,7 +345,8 @@ export function validateProposedAction(raw: unknown): AiProposedAction | null {
   const riskLevel = normalizeRiskLevel(obj.riskLevel);
   const warning = typeof obj.warning === 'string' ? obj.warning.trim() : '';
 
-  if (hasShellOperatorOutsideQuotes(command)) {
+  // Step 1: Strictly reject real shell operators (while ignoring approved mask tokens like <USER_PATH>)
+  if (hasRealShellOperatorOutsideQuotes(command)) {
     return {
       title,
       command,
@@ -339,6 +358,9 @@ export function validateProposedAction(raw: unknown): AiProposedAction | null {
       invalidReason: 'パイプ・リダイレクト・連結演算子（|, >, <, ;, &&, ||）を含むため実行できません。',
     };
   }
+
+  // Step 2: Check for unreplaced placeholders (<USER_PATH>, <SERIAL>, <FILE>, etc.)
+  const placeholderInfo = inspectCommandPlaceholders(command);
 
   const parsed = parseCommandInput(command, 'auto');
   if (!parsed.ok) {
@@ -368,6 +390,14 @@ export function validateProposedAction(raw: unknown): AiProposedAction | null {
     effectiveRiskLevel,
     warning: finalWarning,
     valid: true,
+    ...(placeholderInfo.hasPlaceholders
+      ? {
+          requiresPlaceholderReplacement: true,
+          placeholders: placeholderInfo.placeholders,
+          placeholderNotice:
+            'ファイルパスまたはシリアルが未入力（マスク済み）のため、実値へ置き換えてから実行してください。',
+        }
+      : {}),
   };
 }
 
@@ -382,32 +412,66 @@ export function parseStructuredAiResponse(rawText: string): AiStructuredResponse
   const cleaned = stripJsonFence(rawText);
   try {
     const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-    const explanation =
-      typeof parsed.explanation === 'string' && parsed.explanation.trim()
-        ? parsed.explanation.trim()
-        : rawText.trim();
-    const rootCause = typeof parsed.rootCause === 'string' ? parsed.rootCause.trim() : '';
+    const rawExplanation =
+      typeof parsed.explanation === 'string'
+        ? parsed.explanation
+        : typeof parsed.answer === 'string'
+          ? parsed.answer
+          : '';
+    const explanation = rawExplanation.trim() || rawText.trim();
 
+    const rawType = parsed.responseType;
+    const responseType: AiResponseType =
+      rawType === 'command_help' || rawType === 'troubleshooting' || rawType === 'qa'
+        ? rawType
+        : normalizeResponseType(rawType);
+
+    const rawCause =
+      typeof parsed.estimatedCause === 'string'
+        ? parsed.estimatedCause.trim()
+        : typeof parsed.rootCause === 'string'
+          ? parsed.rootCause.trim()
+          : '';
+
+    // Strictly enforce: estimatedCause is ONLY populated for troubleshooting responses!
+    const estimatedCause =
+      responseType === 'troubleshooting' && rawCause.length > 0 ? rawCause : null;
+
+    const rawActions = Array.isArray(parsed.proposedActions)
+      ? parsed.proposedActions
+      : Array.isArray(parsed.commands)
+        ? parsed.commands
+        : [];
     const proposedActions: AiProposedAction[] = [];
-    if (Array.isArray(parsed.proposedActions)) {
-      for (const item of parsed.proposedActions.slice(0, 6)) {
-        const validated = validateProposedAction(item);
-        if (validated) proposedActions.push(validated);
-      }
+    for (const item of rawActions.slice(0, 6)) {
+      const validated = validateProposedAction(item);
+      if (validated) proposedActions.push(validated);
     }
 
+    const rawNotes = Array.isArray(parsed.followUpNotes)
+      ? parsed.followUpNotes
+      : Array.isArray(parsed.notes)
+        ? parsed.notes
+        : [];
     const followUpNotes: string[] = [];
-    if (Array.isArray(parsed.followUpNotes)) {
-      for (const note of parsed.followUpNotes.slice(0, 8)) {
-        if (typeof note === 'string' && note.trim()) {
-          followUpNotes.push(note.trim());
-        }
+    for (const note of rawNotes.slice(0, 8)) {
+      if (typeof note === 'string' && note.trim()) {
+        followUpNotes.push(note.trim());
       }
     }
 
-    return { explanation, rootCause, proposedActions, followUpNotes };
+    return {
+      responseType,
+      estimatedCause,
+      explanation,
+      rootCause: estimatedCause ?? '',
+      proposedActions,
+      followUpNotes,
+    };
   } catch {
     return {
+      responseType: 'qa',
+      estimatedCause: null,
       explanation: rawText.trim() || '応答の解析に失敗しました。',
       rootCause: '',
       proposedActions: [],
@@ -416,7 +480,7 @@ export function parseStructuredAiResponse(rawText: string): AiStructuredResponse
   }
 }
 
-function buildSystemInstruction(params: {
+export function buildSystemInstruction(params: {
   config: AppConfig;
   validation: PathValidationStatus;
   request: AiChatRequest;
@@ -425,84 +489,96 @@ function buildSystemInstruction(params: {
 }): string {
   const { config, validation, request, recentRuns, maskFn } = params;
   const ds = request.deviceStatus;
+  const includeLogs = Boolean(request.attachLogs || request.errorContext);
 
   const lines: string[] = [
-    'あなたは Windows 11 向け WTRP (Windows Terminal Recovery Project) に組み込まれた ADB / Fastboot トラブルシューティング支援アシスタントです。',
-    '必ず日本語で、簡潔かつ実践的に回答してください。',
+    'あなたは Windows 11 向け WTRP (Windows Terminal Recovery Project) に組み込まれた ADB / Fastboot 専門アシスタントです。',
+    '必ず日本語で、正確かつ簡潔に回答してください。',
     '',
-    '【重要ルール】',
-    '- explanation と reason は要点だけの簡潔な日本語（原則 2〜4文以内）で返すこと。冗長な前置きや重複説明は省く。',
+    '【質問意図の分類と出力ルール（厳守）】',
+    '- responseType を必ず判別すること：',
+    '  - "command_help": コマンド構文や書き込み手順の質問',
+    '  - "troubleshooting": エラー・失敗・認識不良・ブートループ等の原因診断',
+    '  - "qa": 仕様・概念・一般的な質問',
+    '- estimatedCause は responseType が "troubleshooting" で実際にエラー原因を述べる場合のみ設定すること。',
+    '- responseType が "command_help" または "qa" のときは、estimatedCause を必ず null にし、エラーが起きた前提で回答しないこと。',
+    '- explanation と reason は要点だけの簡潔な日本語（原則 2〜4文以内）で返すこと。',
+    '',
+    '【質問条件の厳守 & ADB / Fastboot 正確なドメイン知識】',
+    '- 最優先原則: ユーザーが指定した条件（対象パーティション・スロット A/B・モード・目的）をそのまま満たす正確なコマンドを第 1 候補で返すこと。ユーザー指定のスロットやパーティションを勝手に削除・すり替えないこと。',
+    '- Android A/B パーティションと recovery の正確な仕様：',
+    '  1) 専用 recovery_a / recovery_b パーティションを持つ A/B 端末（多くの Xiaomi / POCO 端末等）では、スロット B のみに焼くコマンドは `fastboot flash recovery_b recovery.img`（または `fastboot --slot=b flash recovery recovery.img`）である。',
+    '  2) 専用 recovery を持たず boot / vendor_boot / init_boot にリカバリが同居する A/B 端末では、該当パーティションに `_a` / `_b` を付けて焼く（機種差の補足として followUpNotes に 1 行で簡潔に記載すること）。',
+    '  3) 非 A/B 端末では `fastboot flash recovery recovery.img` を使う。',
+    '  4) 「A/B 端末の recovery には通常スロット概念がない」といった誤った断言は絶対にしないこと。',
+    '- Fastboot フラグ位置ルール：',
+    '  - `--slot=a` / `--slot=b` / `--disable-verity` / `--disable-verification` 等のグローバルフラグは必ず `flash` より前に置くこと（`fastboot flash recovery --slot=b` のような誤構文は厳禁）。',
+    '  - 1 台接続前提の回答コマンドに余計な `-s <serial>` を付けないこと。',
+    '- ユーザーがローカルファイルパスを指定していない質問では、勝手に `<USER_PATH>` やローカルパスを埋め込まず、`recovery.img` / `boot.img` / `rom.zip` のようなシンプルで汎用的なファイル名で例示すること。',
+    '',
+    '【セキュリティルール】',
     '- proposedActions に入れてよいコマンドは、必ず "adb" または "fastboot" で始まる単発コマンドのみ。',
     '- cmd / PowerShell / 任意の OS コマンド / パイプ(|) / リダイレクト(>, <) / 連結(&&, ||, ;) は絶対に入れない。',
-    '- 破壊的操作（erase / format / -w / flashing lock / oem lock / flash / sideload / rm -rf / dd / mkfs）を提案する場合は、必ず riskLevel を "high" にし、warning に具体的な危険性と前提条件を書く。',
-    '- 原因が確定しない場合は、まず安全に実行できる確認コマンド（adb devices -l / fastboot devices -l / fastboot getvar current-slot 等、riskLevel: "low"）を先に提案する。',
-    '- platform-tools やファイルパスに非 ASCII（日本語・全角スペース等）が含まれる場合、make_f2fs.exe や fastboot -w が失敗しやすいため、英数字パス（C:\\platform-tools 等）への移動やリカバリの Format Data も followUpNotes で案内する。',
+    '- 破壊的操作（erase / format / -w / flashing lock / oem lock / flash / sideload / rm -rf / dd / mkfs）を提案する場合は、必ず riskLevel を "high" にし、warning に具体的な注意点を書く。',
     '',
-    '【現在のアプリ環境情報】',
-    `- 接続モード: ${ds.mode} (toolsReady=${ds.toolsReady})`,
+    '【最小限の現在状態】',
+    `- 接続モード: ${ds.mode}`,
     `- アクティブスロット: ${ds.activeSlot ? ds.activeSlot.toUpperCase() : '不明'}`,
-    `- 設定パーティション: ${config.targetPartition} / 設定対象スロット: ${config.targetSlot}`,
-    `- platform-tools: adb=${validation.adbExists}, fastboot=${validation.fastbootExists}, hasNonAscii=${hasNonAsciiPath(config.platformToolsDir)}, hasSpace=${hasSpaceInPath(config.platformToolsDir)}`,
-    `- .img 設定: exists=${validation.imageExists}, hasNonAscii=${hasNonAsciiPath(config.imagePath)}, hasSpace=${hasSpaceInPath(config.imagePath)}`,
-    `- .zip 設定: exists=${validation.romZipExists}, hasNonAscii=${hasNonAsciiPath(config.romZipPath)}, hasSpace=${hasSpaceInPath(config.romZipPath)}`,
   ];
 
-  const errCtx = request.errorContext;
-  if (errCtx) {
+  // ONLY inject past error logs / local environment diagnostics when explicitly in troubleshooting/attachLogs mode
+  if (includeLogs) {
     lines.push(
-      '',
-      '【引き継ぎ済みエラー情報】',
-      `- タスク: ${errCtx.title}`,
-      `- コマンド: ${maskFn(errCtx.command)}`,
-      `- 終了コード: ${errCtx.exitCode ?? '不明'}`,
-      `- 一時フォルダ切替(TEMP/TMP): ${errCtx.tempOverriddenTo ?? 'なし'}`,
-      `- エラー要約: ${maskFn(errCtx.errorSummary)}`,
-      `- ログ抜粋:\n${maskFn(errCtx.excerpt).slice(0, 2500)}`
+      `- platform-tools: adb=${validation.adbExists}, fastboot=${validation.fastbootExists}, hasNonAscii=${hasNonAsciiPath(config.platformToolsDir)}, hasSpace=${hasSpaceInPath(config.platformToolsDir)}`
     );
-  } else if (recentRuns.length > 0) {
-    const latest = recentRuns[0];
-    const tailLogs = latest.logs
-      .slice(-15)
-      .map((l) => l.text)
-      .join('\n');
-    lines.push(
-      '',
-      '【直近の実行記録】',
-      `- コマンド: ${maskFn(latest.displayCommand)}`,
-      `- 終了コード: ${latest.exitCode ?? '不明'} / hasError=${latest.hasError}`,
-      `- 一時フォルダ切替(TEMP/TMP): ${latest.tempOverriddenTo ?? 'なし'}`,
-      `- 出力末尾:\n${maskFn(tailLogs).slice(0, 2000)}`
-    );
+
+    const errCtx = request.errorContext;
+    if (errCtx) {
+      lines.push(
+        '',
+        '【引き継ぎ済みエラー情報】',
+        `- タスク: ${errCtx.title}`,
+        `- コマンド: ${maskFn(errCtx.command)}`,
+        `- 終了コード: ${errCtx.exitCode ?? '不明'}`,
+        `- 一時フォルダ切替(TEMP/TMP): ${errCtx.tempOverriddenTo ?? 'なし'}`,
+        `- エラー要約: ${maskFn(errCtx.errorSummary)}`,
+        `- ログ抜粋:\n${maskFn(errCtx.excerpt).slice(-16000)}`
+      );
+    } else if (recentRuns.length > 0) {
+      const latest = recentRuns[0];
+      const tailLogs = latest.logs
+        .slice(-40)
+        .map((l) => l.text)
+        .join('\n');
+      lines.push(
+        '',
+        '【添付された直近ログ】',
+        `- コマンド: ${maskFn(latest.displayCommand)}`,
+        `- 終了コード: ${latest.exitCode ?? '不明'} / hasError=${latest.hasError}`,
+        `- 一時フォルダ切替(TEMP/TMP): ${latest.tempOverriddenTo ?? 'なし'}`,
+        `- 出力末尾:\n${maskFn(tailLogs).slice(-12000)}`
+      );
+    }
   }
 
   return lines.join('\n');
 }
 
-export async function sendGeminiChat(params: {
-  apiKey: string;
+export function buildGeminiChatPayload(params: {
   config: AppConfig;
   validation: PathValidationStatus;
   request: AiChatRequest;
   recentRuns: CommandRunRecord[];
   username?: string;
-  fetchFn?: typeof fetch;
-}): Promise<AiChatResult> {
-  const { apiKey, config, validation, request, recentRuns, fetchFn = globalThis.fetch } = params;
-
-  if (!apiKey) {
-    return {
-      ok: false,
-      message: 'Gemini API キーが未設定です。Settings 画面から API キーを保存してください。',
-    };
-  }
-
-  const modelId = config.geminiModel.trim().replace(/^models\//, '');
-  if (!modelId) {
-    return {
-      ok: false,
-      message: '使用する Gemini モデルが未設定です。Settings 画面で「モデル一覧を取得」し、モデルを選択してください。',
-    };
-  }
+}): {
+  modelId: string;
+  migratedFrom: string | null;
+  maskedApplied: boolean;
+  body: Record<string, unknown>;
+} {
+  const { config, validation, request, recentRuns } = params;
+  const resolved = resolveEffectiveGeminiModel(config.geminiModel);
+  const modelId = resolved.modelId;
 
   const shouldMask = config.aiMaskSensitiveData;
   let username = params.username;
@@ -513,7 +589,11 @@ export async function sendGeminiChat(params: {
       username = process.env.USERNAME;
     }
   }
-  const knownSerials = [request.deviceStatus.serial];
+  const knownSerials = [
+    request.deviceStatus.serial,
+    request.deviceStatus.selectedSerial,
+    ...(request.deviceStatus.devices ?? []).map((d) => d.serial),
+  ];
 
   const maskFn = (text: string) =>
     shouldMask ? maskSensitiveText(text, { username, serials: knownSerials }) : text;
@@ -526,38 +606,66 @@ export async function sendGeminiChat(params: {
     maskFn,
   });
 
-  // Limit to last 12 turns to keep payload bounded and relevant
   const trimmedMessages = request.messages.slice(-12);
   const contents = trimmedMessages.map((msg) => ({
     role: msg.role === 'model' ? 'model' : 'user',
     parts: [{ text: maskFn(msg.text) }],
   }));
 
-  if (contents.length === 0) {
+  const generationConfig = buildGeminiGenerationConfig(modelId, {
+    responseMimeType: 'application/json',
+    responseSchema: RESPONSE_SCHEMA,
+  });
+
+  return {
+    modelId,
+    migratedFrom: resolved.migratedFrom,
+    maskedApplied: shouldMask,
+    body: {
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents,
+      generationConfig,
+    },
+  };
+}
+
+export async function sendGeminiChat(params: {
+  apiKey: string;
+  config: AppConfig;
+  validation: PathValidationStatus;
+  request: AiChatRequest;
+  recentRuns: CommandRunRecord[];
+  username?: string;
+  fetchFn?: typeof fetch;
+}): Promise<AiChatResult> {
+  const { apiKey, fetchFn = globalThis.fetch } = params;
+
+  if (!apiKey) {
+    return {
+      ok: false,
+      message: 'Gemini API キーが未設定です。Settings 画面から API キーを保存してください。',
+    };
+  }
+
+  const built = buildGeminiChatPayload(params);
+  const contents = built.body.contents as unknown[];
+  if (!Array.isArray(contents) || contents.length === 0) {
     return { ok: false, message: '送信するメッセージが空です。' };
   }
 
   try {
     const response = await fetchWithTimeout(
       fetchFn,
-      `${GEMINI_API_BASE}/models/${encodeURIComponent(modelId)}:generateContent`,
+      `${GEMINI_API_BASE}/models/${encodeURIComponent(built.modelId)}:generateContent`,
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-goog-api-key': apiKey,
         },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents,
-          generationConfig: {
-            temperature: 0.2,
-            responseMimeType: 'application/json',
-            responseSchema: RESPONSE_SCHEMA,
-          },
-        }),
+        body: JSON.stringify(built.body),
       },
-      40000
+      45000
     );
 
     const bodyText = await response.text();
@@ -593,8 +701,9 @@ export async function sendGeminiChat(params: {
     return {
       ok: true,
       response: structured,
-      modelUsed: modelId,
-      maskedApplied: shouldMask,
+      modelUsed: built.modelId,
+      migratedFrom: built.migratedFrom,
+      maskedApplied: built.maskedApplied,
     };
   } catch (err: unknown) {
     return {
